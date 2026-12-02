@@ -53,12 +53,15 @@ with FanqieIngestor.from_env(IngestorConfig.from_env()) as ingestor:
 fanqie-ingestor serve
 ```
 
-接口列表（请求头支持 `X-Ingestor-Token` 或兼容 `X-Resolver-Token`）：
-- `GET /v1/health` — 健康状态、工作模式与缓存统计
+接口列表（请求头支持 `X-Ingestor-Token` 或兼容 `X-Resolver-Token`，完整协议与客户端示例见 [docs/INTEGRATION.md](docs/INTEGRATION.md)）：
+- `GET /v1/health` — 健康状态、提取模式、按需运行时配置与缓存统计
 - `GET /v1/stats` — 对齐缓存/作者库/批次进度统计
 - `POST /v1/align` — 单首入库对齐（返回完整 `AlignResult`）
-- `POST /v1/align/batch` — 有界批量对齐（每次 1–50 首）
+- `POST /v1/align/batch` — 有界批量对齐（每次 1–50 首，内置熔断守卫）
 - `POST /v1/resolve` — 兼容协议 v1 的定位响应
+- `POST /v1/runtime/stop` — 显式关闭按需拉起的 Android AVD
+
+运维脚本：使用 `./scripts/serve-start.sh`、`./scripts/serve-smoke.sh` 与 `./scripts/serve-stop.sh` 完成一键启停与联调自检。
 
 调用示例：
 

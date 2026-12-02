@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from . import __version__
 from .config import IngestorConfig
 from .engine import FanqieIngestor
-from .models import AlignStatus, SongQuery
+from .models import AlignResult, AlignStatus, IngestorError, SongQuery
 
 
 class AlignRequestItem(BaseModel):
@@ -42,6 +42,18 @@ class _CompatSongInput(BaseModel):
 class _CompatResolveRequest(BaseModel):
     protocol_version: int = 1
     song: _CompatSongInput
+
+
+def _to_song_query(item: AlignRequestItem) -> SongQuery:
+    return SongQuery(
+        title=item.title,
+        artist=item.artist,
+        request_id=item.request_id,
+        album=item.album,
+        version=item.version,
+        known_book_id=item.known_book_id,
+        known_track_url=item.known_track_url,
+    )
 
 
 def create_app(
@@ -86,9 +98,12 @@ def create_app(
             "status": "ok",
             "version": __version__,
             "locator_mode": active_config.locator_mode,
+            "extract_mode": active_config.android.extract_mode,
             "verify_public_page": active_config.verify_public_page,
             "on_demand_configured": active_ingestor.runtime.configured,
             "runtime_active": active_ingestor.runtime.is_active,
+            "idle_stop_seconds": active_config.idle_stop_seconds,
+            "stop_on_close": active_config.stop_on_close,
             "stats": active_ingestor.store.stats(),
         }
 
@@ -96,43 +111,63 @@ def create_app(
     def stats() -> dict[str, Any]:
         return {"status": "ok", "stats": active_ingestor.store.stats()}
 
+    @app.post("/v1/runtime/stop", dependencies=[Depends(require_token)])
+    def stop_runtime() -> dict[str, Any]:
+        with align_lock:
+            try:
+                active_ingestor.runtime.stop_now(raise_on_error=True)
+            except IngestorError as exc:
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
+        return {
+            "status": "ok",
+            "on_demand_configured": active_ingestor.runtime.configured,
+            "runtime_active": active_ingestor.runtime.is_active,
+        }
+
     @app.post("/v1/align", dependencies=[Depends(require_token)])
     def align_one(payload: AlignRequestItem) -> dict[str, Any]:
-        query = SongQuery(
-            title=payload.title,
-            artist=payload.artist,
-            request_id=payload.request_id,
-            album=payload.album,
-            version=payload.version,
-            known_book_id=payload.known_book_id,
-            known_track_url=payload.known_track_url,
-        )
+        query = _to_song_query(payload)
         with align_lock:
             result = active_ingestor.align_one(query, use_cache=payload.use_cache)
         return result.to_dict()
 
     @app.post("/v1/align/batch", dependencies=[Depends(require_token)])
     def align_batch(payload: AlignBatchRequest) -> dict[str, Any]:
-        queries = [
-            SongQuery(
-                title=item.title,
-                artist=item.artist,
-                request_id=item.request_id,
-                album=item.album,
-                version=item.version,
-                known_book_id=item.known_book_id,
-                known_track_url=item.known_track_url,
-            )
-            for item in payload.items
-        ]
+        threshold = active_config.max_consecutive_errors
+        results: list[AlignResult] = []
+        consecutive_errors = 0
+        aborted = False
+        abort_reason: str | None = None
         with align_lock:
-            results = active_ingestor.align_batch(queries, use_cache=payload.use_cache)
+            for item in payload.items:
+                result = active_ingestor.align_one(
+                    _to_song_query(item), use_cache=payload.use_cache
+                )
+                results.append(result)
+                if result.status is AlignStatus.ERROR:
+                    consecutive_errors += 1
+                    if result.error_code == "search_verification_required":
+                        aborted = True
+                        abort_reason = f"触发人机验证立即熔断 ({result.reason})"
+                        break
+                    if threshold > 0 and consecutive_errors >= threshold:
+                        detail = result.error_code or result.reason
+                        aborted = True
+                        abort_reason = (
+                            f"连续 {consecutive_errors} 次入库异常触发熔断 (last={detail})"
+                        )
+                        break
+                else:
+                    consecutive_errors = 0
         return {
-            "total": len(results),
+            "total": len(payload.items),
+            "processed": len(results),
             "aligned": sum(r.status is AlignStatus.ALIGNED for r in results),
             "needs_review": sum(r.status is AlignStatus.NEEDS_REVIEW for r in results),
             "not_found": sum(r.status is AlignStatus.NOT_FOUND for r in results),
             "error": sum(r.status is AlignStatus.ERROR for r in results),
+            "aborted": aborted,
+            "abort_reason": abort_reason,
             "results": [r.to_dict() for r in results],
         }
 
