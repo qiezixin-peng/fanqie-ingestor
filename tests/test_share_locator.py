@@ -853,5 +853,140 @@ def test_share_locator_recovers_from_android_anr_dialog() -> None:
     assert adb.start_calls == [False, True]
 
 
+def test_adb_dump_ui_xml_skips_keyevent_on_null_root_node(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    xml_ok = _xml_doc(("底线", "", "", "android.widget.TextView", "[10,20][50,60]"))
+    seen_cmds: list[list[str]] = []
+    dump_outputs = [
+        "ERROR: null root node returned by UiTestAutomationBridge.\n",
+        "UI hierchary dumped to: /sdcard/fq_ingestor_ui.xml\n",
+        "ERROR: could not get idle state.\n",
+        "UI hierchary dumped to: /sdcard/fq_ingestor_ui.xml\n",
+    ]
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(cmd)
+        if "dump" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=dump_outputs.pop(0), stderr="")
+        if "cat" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=xml_ok, stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("fanqie_ingestor.android.adb.subprocess.run", fake_run)
+    monkeypatch.setattr("fanqie_ingestor.android.adb.time.sleep", lambda _s: None)
+    client = AdbClient("adb", "emulator-5554")
+
+    assert "</hierarchy>" in client.dump_ui_xml(retries=1)
+    assert not any("127" in cmd for cmd in seen_cmds)
+
+    seen_cmds.clear()
+    assert "</hierarchy>" in client.dump_ui_xml(retries=1)
+    assert any(cmd[-2:] == ["keyevent", "127"] for cmd in seen_cmds)
+    assert any("window_animation_scale" in cmd for cmd in seen_cmds)
+
+
+def test_share_locator_waits_for_cold_app_focus_before_searching() -> None:
+    search_ok = _xml_doc(
+        ("底线", "", "", "android.widget.TextView", "[100,260][300,300]"),
+        ("桃之幺幺 · 热度8.2万", "", "", "android.widget.TextView", "[100,310][420,340]"),
+    )
+    player_ui = _xml_doc(("分享", "", "", "android.widget.TextView", "[250,920][330,990]"))
+    sheet_copy = _xml_doc(("复制链接", "", "", "android.widget.TextView", "[551,1000][647,1035]"))
+    pasted = _xml_doc(
+        ("https://m.novelfm.com/s/XUjcCinULcY/", "", "com.xs.fm.lite:id/fp3",
+         "android.widget.EditText", "[152,88][564,160]"),
+    )
+    focus_seq = [
+        "mCurrentFocus=Window{1 u0 com.google.android.apps.nexuslauncher/.NexusLauncherActivity}",
+        "mCurrentFocus=Window{2 u0 com.xs.fm.lite/com.dragon.read.pages.splash.SplashActivity}",
+        "mCurrentFocus=null\nmFocusedApp=ActivityRecord{3 u0 com.xs.fm.lite/.MainFragmentActivity}",
+        "mCurrentFocus=Window{4 u0 com.xs.fm.lite/com.dragon.read.pages.main.MainFragmentActivity}",
+    ]
+
+    class _ColdBootAdb(_FakeShareAdb):
+        def __init__(self) -> None:
+            super().__init__([search_ok, player_ui, sheet_copy, pasted])
+            self.events: list[str] = []
+
+        def start_app(self, _pkg: str, _act: str) -> bool:
+            return True
+
+        def focused_window(self) -> str:
+            val = focus_seq.pop(0) if focus_seq else (
+                "mCurrentFocus=Window{5 u0 com.xs.fm.lite/.AudioPlaySingleActivity}"
+            )
+            self.events.append(f"focus:{val.splitlines()[0]}")
+            return val
+
+        def open_uri(self, uri: str, pkg: str) -> None:
+            self.events.append(f"open:{uri}")
+            super().open_uri(uri, pkg)
+
+    now = [0.0]
+    adb = _ColdBootAdb()
+    cfg = AndroidConfig(
+        extract_mode="share_link",
+        app_start_seconds=2.0,
+        search_results_seconds=0.5,
+        result_open_seconds=0.05,
+        share_timeout_seconds=1.0,
+        poll_interval_seconds=0.05,
+        cache_clean_every=0,
+    )
+    locator = ShareLinkAndroidLocator(
+        cfg, adb=adb,  # type: ignore[arg-type]
+        resolve_url=lambda _u: "7709337678893812761",
+        sleep=lambda secs: now.__setitem__(0, now[0] + secs),
+        clock=lambda: now[0],
+    )
+    res = locator.locate(SongQuery(title="底线", artist="桃之幺幺"))
+    assert len(res) == 1 and res[0].book_id == "7709337678893812761"
+    main_idx = next(i for i, e in enumerate(adb.events) if "MainFragmentActivity" in e)
+    first_open_idx = next(i for i, e in enumerate(adb.events) if e.startswith("open:"))
+    assert main_idx < first_open_idx
+
+
+def test_wait_for_song_target_retries_transient_null_root_node() -> None:
+    search_ok = _xml_doc(
+        ("底线", "", "", "android.widget.TextView", "[100,260][300,300]"),
+        ("桃之幺幺 · 热度8.2万", "", "", "android.widget.TextView", "[100,310][420,340]"),
+    )
+    player_ui = _xml_doc(("分享", "", "", "android.widget.TextView", "[250,920][330,990]"))
+    sheet_copy = _xml_doc(("复制链接", "", "", "android.widget.TextView", "[551,1000][647,1035]"))
+    pasted = _xml_doc(
+        ("https://m.novelfm.com/s/XUjcCinULcY/", "", "com.xs.fm.lite:id/fp3",
+         "android.widget.EditText", "[152,88][564,160]"),
+    )
+
+    class _NullRootOnceAdb(_FakeShareAdb):
+        def __init__(self) -> None:
+            super().__init__([search_ok, player_ui, sheet_copy, pasted])
+            self.dump_calls = 0
+
+        def dump_ui_xml(
+            self, *, remote_path: str = "/sdcard/fq_ingestor_ui.xml", retries: int = 2
+        ) -> str:
+            self.dump_calls += 1
+            if self.dump_calls == 1:
+                raise AdbError(
+                    "uiautomator dump 失败: ERROR: null root node returned by "
+                    "UiTestAutomationBridge."
+                )
+            return super().dump_ui_xml(remote_path=remote_path, retries=retries)
+
+    now = [0.0]
+    adb = _NullRootOnceAdb()
+    locator = ShareLinkAndroidLocator(
+        _share_config(search_results_seconds=2.0), adb=adb,  # type: ignore[arg-type]
+        resolve_url=lambda _u: "7709337678893812761",
+        sleep=lambda secs: now.__setitem__(0, now[0] + secs),
+        clock=lambda: now[0],
+    )
+    res = locator.locate(SongQuery(title="底线", artist="桃之幺幺"))
+    assert len(res) == 1 and res[0].book_id == "7709337678893812761"
+    assert adb.dump_calls >= 2
+
+
 
 

@@ -7,6 +7,8 @@ from collections.abc import Callable
 from .adb import AdbClient, AdbError
 from .ui_xml import (
     UiNode,
+    extract_share_url,
+    find_edit_text_value,
     find_node_by_id_suffix,
     find_node_by_text,
     parse_dumpsys_view_hierarchy,
@@ -161,3 +163,75 @@ def reset_app_process(
             force_stop_fn(package_name)
     if cooldown_seconds > 0:
         sleep(cooldown_seconds)
+
+
+def _has_ready_app_window(focused: str, package_name: str) -> bool:
+    if not focused.strip():
+        return True
+    if is_app_error_dialog(focused):
+        return False
+    focus_lines = [line for line in focused.splitlines() if "mCurrentFocus" in line]
+    for line in focus_lines or [focused]:
+        if "mCurrentFocus=null" in line:
+            continue
+        if package_name in line and "SplashActivity" not in line:
+            return True
+        if "PopupWindow" in line and package_name in focused and "SplashActivity" not in focused:
+            return True
+    return False
+
+
+def wait_for_app_ready(
+    adb: AdbClient,
+    package_name: str,
+    *,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+    initial_delay: float,
+    timeout_seconds: float,
+    poll_interval: float = 1.0,
+) -> None:
+    """Poll focused window after cold launch until a non-splash window or error dialog appears."""
+    started = clock()
+    deadline = started + max(initial_delay, timeout_seconds)
+    if initial_delay > 0:
+        sleep(initial_delay)
+    step = max(0.2, poll_interval)
+    while True:
+        focused = _safe_focused_window(adb)
+        if _has_ready_app_window(focused, package_name) or is_app_error_dialog(focused):
+            return
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return
+        sleep(min(step, remaining))
+
+
+def read_clipboard_via_search_box(
+    adb: AdbClient,
+    package_name: str,
+    display_size: tuple[int, int],
+    sleep: Callable[[float], None],
+) -> str:
+    """Paste clipboard into Fanqie search input so zero-root Android 14 can read the share URL."""
+    adb.open_uri("novelfm8661://search", package_name)
+    sleep(0.8)
+    adb.press(279)
+    sleep(0.4)
+    nodes = parse_ui_nodes(adb.dump_ui_xml())
+    value = find_edit_text_value(nodes)
+    if extract_share_url(value) is not None:
+        return value
+    screen_w, screen_h = display_size
+    edit_node = find_node_by_id_suffix(nodes, ":id/fp3") or next(
+        (n for n in nodes if "EditText" in n.class_name), None
+    )
+    target = (
+        (edit_node.cx, edit_node.cy)
+        if edit_node is not None
+        else (round(screen_w * 0.45), round(screen_h * 0.097))
+    )
+    adb.tap(*target)
+    adb.press(279)
+    sleep(0.4)
+    return find_edit_text_value(parse_ui_nodes(adb.dump_ui_xml()))

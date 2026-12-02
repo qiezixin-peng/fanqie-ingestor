@@ -223,11 +223,16 @@ class AdbClient:
                         if "</hierarchy>" in xml_text:
                             return xml_text
                 if attempt < retries:
-                    with contextlib.suppress(AdbError):
-                        self.press(127)
-                    if "could not get idle state" in last_output.lower():
+                    lowered = last_output.lower()
+                    if "could not get idle state" in lowered:
+                        with contextlib.suppress(AdbError):
+                            self.press(127)
                         self.disable_animations()
-                    time.sleep(0.3)
+                        time.sleep(0.3)
+                    elif "null root node" in lowered:
+                        time.sleep(1.0)
+                    else:
+                        time.sleep(0.3)
         finally:
             with contextlib.suppress(AdbError):
                 self._run(

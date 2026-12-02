@@ -15,9 +15,11 @@ from .adb import AdbClient, AdbError
 from .share_recovery import (
     dismiss_foreign_overlay,
     is_foreign_window,
+    read_clipboard_via_search_box,
     read_player_nodes,
     recover_ui_state,
     reset_app_process,
+    wait_for_app_ready,
 )
 from .ui_helpers import search_cue, search_deeplink_uri
 from .ui_xml import (
@@ -25,7 +27,6 @@ from .ui_xml import (
     detect_search_ui_error,
     extract_share_hint,
     extract_share_url,
-    find_edit_text_value,
     find_mini_player_target,
     find_node_by_id_suffix,
     find_node_by_text,
@@ -168,7 +169,17 @@ class ShareLinkAndroidLocator:
     def _ensure_app_running(self, adb: AdbClient) -> None:
         launched = adb.start_app(self.config.package_name, self.config.activity_name)
         if launched and self.config.app_start_seconds > 0:
-            self._sleep(self.config.app_start_seconds)
+            ready_timeout = (
+                60.0 if self.config.app_start_seconds >= 1.0 else self.config.app_start_seconds
+            )
+            wait_for_app_ready(
+                adb,
+                self.config.package_name,
+                clock=self._clock,
+                sleep=self._sleep,
+                initial_delay=self.config.app_start_seconds,
+                timeout_seconds=ready_timeout,
+            )
 
     def _ensure_device(self) -> tuple[AdbClient, tuple[int, int]]:
         if self._adb is None:
@@ -268,7 +279,14 @@ class ShareLinkAndroidLocator:
         step = max(0.6, self.config.poll_interval_seconds)
         net_error_count = 0
         while True:
-            nodes = parse_ui_nodes(adb.dump_ui_xml())
+            try:
+                nodes = parse_ui_nodes(adb.dump_ui_xml())
+            except AdbError as exc:
+                remaining = deadline - self._clock()
+                if "null root node" in str(exc).lower() and remaining > 0:
+                    self._sleep(min(step, remaining))
+                    continue
+                raise
             match = find_song_node(nodes, title, artist, display_size=display_size)
             if match is not None:
                 return match
@@ -305,7 +323,9 @@ class ShareLinkAndroidLocator:
             raise _share_err("未能在分享面板找到复制链接按钮")
         adb.tap(copy_node.cx, copy_node.cy)
         self._sleep(0.6)
-        return self._read_clipboard_via_search_box(adb, display_size)
+        return read_clipboard_via_search_box(
+            adb, self.config.package_name, display_size, self._sleep
+        )
 
     def _open_share_sheet(self, adb: AdbClient, display_size: tuple[int, int]) -> list[UiNode]:
         for attempt in range(2):
@@ -339,31 +359,6 @@ class ShareLinkAndroidLocator:
             ):
                 return sheet_nodes
         raise _share_err("未能打开歌曲分享面板")
-
-    def _read_clipboard_via_search_box(
-        self, adb: AdbClient, display_size: tuple[int, int]
-    ) -> str:
-        adb.open_uri("novelfm8661://search", self.config.package_name)
-        self._sleep(0.8)
-        adb.press(279)
-        self._sleep(0.4)
-        nodes = parse_ui_nodes(adb.dump_ui_xml())
-        value = find_edit_text_value(nodes)
-        if extract_share_url(value) is not None:
-            return value
-        screen_w, screen_h = display_size
-        edit_node = find_node_by_id_suffix(nodes, ":id/fp3") or next(
-            (n for n in nodes if "EditText" in n.class_name), None
-        )
-        target = (
-            (edit_node.cx, edit_node.cy)
-            if edit_node is not None
-            else (round(screen_w * 0.45), round(screen_h * 0.097))
-        )
-        adb.tap(*target)
-        adb.press(279)
-        self._sleep(0.4)
-        return find_edit_text_value(parse_ui_nodes(adb.dump_ui_xml()))
 
     def _after_locate(self, adb: AdbClient) -> None:
         self._recover_ui(adb)
