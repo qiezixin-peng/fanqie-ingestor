@@ -1,0 +1,58 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "fanqie-ingestor"
+version = "0.2.0"
+description = "Standalone identity-first Fanqie music ingestion and URL/ID alignment component"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "httpx>=0.28,<1",
+  "openpyxl>=3.1,<4",
+]
+
+[project.optional-dependencies]
+android = [
+  "frida==17.27.5",
+]
+server = [
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.34,<1",
+]
+all = [
+  "frida==17.27.5",
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.34,<1",
+]
+dev = [
+  "mypy>=1.15,<2",
+  "pytest>=8.3,<9",
+  "ruff>=0.11,<1",
+  "types-openpyxl>=3.1,<4",
+]
+
+[project.scripts]
+fanqie-ingestor = "fanqie_ingestor.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/fanqie_ingestor"]
+artifacts = ["src/fanqie_ingestor/android/observe_requests.bundle.js"]
+
+[tool.pytest.ini_options]
+addopts = "-q --strict-markers --strict-config"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+allowed-confusables = ["，", "。", "！", "？", "：", "（", "）", "【", "】", "“", "”", "‘", "’"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+packages = ["fanqie_ingestor"]

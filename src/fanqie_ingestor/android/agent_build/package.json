@@ -1,0 +1,4 @@
+{
+  "private": true,
+  "dependencies": {"frida-java-bridge": "7.1.0"}
+}
