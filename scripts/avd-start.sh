@@ -38,13 +38,14 @@ fi
 mkdir -p "$ANDROID_AVD_HOME"
 if ! pgrep -f '[q]emu-system-x86_64.*fanqie_api34' >/dev/null 2>&1; then
   setsid -f "$EMULATOR" -avd fanqie_api34 -no-window -no-audio -no-boot-anim \
-    -gpu swiftshader_indirect -memory 3072 -cores 4 \
+    -no-snapshot -gpu swiftshader_indirect -memory 3072 -cores 4 \
     -dns-server 223.5.5.5,119.29.29.29 -no-metrics \
     > "$BASE_DIR/runtime/avd/emulator.log" 2>&1 < /dev/null
 fi
 
 for _ in $(seq 1 90); do
   if is_ready; then
+    sleep 3
     disable_animations
     echo "fanqie-avd ready (serial=$SERIAL)"
     exit 0

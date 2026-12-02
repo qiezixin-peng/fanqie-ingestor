@@ -13,6 +13,7 @@ from fanqie_ingestor.android.share_locator import (
     ShareLinkAndroidLocator,
     resolve_share_url_to_book_id,
 )
+from fanqie_ingestor.android.share_recovery import is_app_error_dialog, is_foreign_window
 from fanqie_ingestor.android.ui_xml import (
     detect_search_ui_error,
     extract_share_hint,
@@ -789,6 +790,67 @@ def test_share_locator_share_error_triggers_ui_recovery() -> None:
     with pytest.raises(IngestorError, match="未能打开歌曲分享面板"):
         locator.locate(SongQuery(title="底线", artist="桃之幺幺"))
     assert adb.pressed[-2:] == [127, 4]
+
+
+def test_share_locator_recovers_from_android_anr_dialog() -> None:
+    anr_focused = (
+        "mCurrentFocus=Window{5625eaf u0 Application Not Responding: com.xs.fm.lite}\n"
+        "mFocusedApp=ActivityRecord{35648bd u0 com.xs.fm.lite/"
+        "com.dragon.read.pages.main.MainFragmentActivity t8}"
+    )
+    assert is_app_error_dialog(anr_focused) is True
+    assert is_foreign_window(anr_focused, "com.xs.fm.lite") is True
+
+    anr_xml = _xml_doc(
+        ("番茄音乐（原畅听音乐） isn't responding", "", "android:id/alertTitle",
+         "android.widget.TextView", "[133,1037][947,1163]"),
+        ("Close app", "", "android:id/aerr_close",
+         "android.widget.Button", "[70,1202][1010,1328]"),
+        ("Wait", "", "android:id/aerr_wait",
+         "android.widget.Button", "[70,1328][1010,1454]"),
+    )
+    search_ok = _xml_doc(
+        ("底线", "", "", "android.widget.TextView", "[100,260][300,300]"),
+        ("桃之幺幺 · 热度8.2万", "", "", "android.widget.TextView", "[100,310][420,340]"),
+    )
+    player_ui = _xml_doc(("分享", "", "", "android.widget.TextView", "[250,920][330,990]"))
+    sheet_copy = _xml_doc(("复制链接", "", "", "android.widget.TextView", "[551,1000][647,1035]"))
+    pasted = _xml_doc(
+        ("https://m.novelfm.com/s/XUjcCinULcY/", "", "com.xs.fm.lite:id/fp3",
+         "android.widget.EditText", "[152,88][564,160]"),
+    )
+
+    class _AnrAdb(_FakeShareAdb):
+        def __init__(self) -> None:
+            super().__init__([anr_xml, search_ok, player_ui, sheet_copy, pasted])
+            self.anr = True
+            self.start_calls: list[bool] = []
+            self.force_stopped: list[str] = []
+
+        def start_app(self, _pkg: str, _act: str) -> bool:
+            launched = not self.anr
+            self.start_calls.append(launched)
+            return launched
+
+        def force_stop(self, pkg: str) -> None:
+            self.force_stopped.append(pkg)
+            self.anr = False
+
+        def focused_window(self) -> str:
+            if self.anr:
+                return anr_focused
+            return "mCurrentFocus=Window{8f u0 com.xs.fm.lite/.AudioPlaySingleActivity}"
+
+    adb = _AnrAdb()
+    locator = ShareLinkAndroidLocator(
+        _share_config(), adb=adb,  # type: ignore[arg-type]
+        resolve_url=lambda _u: "7709337678893812761", sleep=lambda _s: None,
+    )
+    res = locator.locate(SongQuery(title="底线", artist="桃之幺幺"))
+    assert len(res) == 1 and res[0].book_id == "7709337678893812761"
+    assert (540, 1265) in adb.taps
+    assert adb.force_stopped == ["com.xs.fm.lite"]
+    assert adb.start_calls == [False, True]
 
 
 

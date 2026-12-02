@@ -7,6 +7,7 @@ export ADB_MDNS=0
 
 ADB="$ANDROID_SDK_ROOT/platform-tools/adb"
 
+"$ADB" -s emulator-5554 shell am force-stop com.xs.fm.lite 2>/dev/null || true
 "$ADB" -s emulator-5554 emu kill 2>/dev/null || true
 
 for _ in $(seq 1 30); do

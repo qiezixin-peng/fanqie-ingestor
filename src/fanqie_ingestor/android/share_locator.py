@@ -165,19 +165,23 @@ class ShareLinkAndroidLocator:
             adb, self.config.package_name, self._display_size or (1080, 2400), self._sleep
         )
 
+    def _ensure_app_running(self, adb: AdbClient) -> None:
+        launched = adb.start_app(self.config.package_name, self.config.activity_name)
+        if launched and self.config.app_start_seconds > 0:
+            self._sleep(self.config.app_start_seconds)
+
     def _ensure_device(self) -> tuple[AdbClient, tuple[int, int]]:
         if self._adb is None:
             self._adb = AdbClient(self.config.adb_executable, self.config.adb_serial)
         adb = self._adb
-        launched = adb.start_app(self.config.package_name, self.config.activity_name)
-        if launched and self.config.app_start_seconds > 0:
-            self._sleep(self.config.app_start_seconds)
+        self._ensure_app_running(adb)
         if self._display_size is None:
             disable_fn = getattr(adb, "disable_animations", None)
             if callable(disable_fn):
                 disable_fn()
             self._display_size = adb.display_size()
-        dismiss_foreign_overlay(adb, self.config.package_name, self._display_size, self._sleep)
+        if dismiss_foreign_overlay(adb, self.config.package_name, self._display_size, self._sleep):
+            self._ensure_app_running(adb)
         return adb, self._display_size
 
     def _search_target(
@@ -199,6 +203,7 @@ class ShareLinkAndroidLocator:
         if result_target is None and dismiss_foreign_overlay(
             adb, self.config.package_name, display_size, self._sleep
         ):
+            self._ensure_app_running(adb)
             result_target = self._search_target(
                 adb, primary_query, query.title, query.artist,
                 display_size, self.config.search_results_seconds,

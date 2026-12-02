@@ -13,14 +13,26 @@ from .ui_xml import (
     parse_ui_nodes,
 )
 
-_DISMISS_LABELS = ("Cancel", "取消", "暂不", "以后再说", "跳过", "关闭")
+_DISMISS_LABELS = ("Cancel", "Close app", "取消", "关闭应用", "暂不", "以后再说", "跳过", "关闭")
+_APP_ERROR_WINDOW_MARKERS = ("Application Not Responding", "Application Error")
 _COMPONENT_PKG_RE = re.compile(r"([A-Za-z0-9_]+\.[A-Za-z0-9_.]+)/[A-Za-z0-9_.$]+")
+
+
+def is_app_error_dialog(focused: str) -> bool:
+    """Return True when focused window shows an Android ANR or crash system dialog."""
+    if not focused.strip():
+        return False
+    focus_lines = [line for line in focused.splitlines() if "mCurrentFocus" in line]
+    lines = focus_lines or [focused]
+    return any(marker in line for line in lines for marker in _APP_ERROR_WINDOW_MARKERS)
 
 
 def is_foreign_window(focused: str, package_name: str) -> bool:
     """Return True when focused window belongs to another Android package."""
     if not focused.strip():
         return False
+    if is_app_error_dialog(focused):
+        return True
     focus_lines = [line for line in focused.splitlines() if "mCurrentFocus" in line]
     for line in focus_lines:
         pkgs = _COMPONENT_PKG_RE.findall(line)
@@ -36,6 +48,35 @@ def _safe_focused_window(adb: AdbClient) -> str:
     return ""
 
 
+def _safe_ui_nodes(adb: AdbClient) -> list[UiNode]:
+    with contextlib.suppress(AdbError):
+        return parse_ui_nodes(adb.dump_ui_xml())
+    return []
+
+
+def _dismiss_app_error(
+    adb: AdbClient,
+    package_name: str,
+    display_size: tuple[int, int],
+    sleep: Callable[[float], None],
+) -> None:
+    nodes = _safe_ui_nodes(adb)
+    close_btn = find_node_by_id_suffix(
+        nodes, ":id/aerr_close", display_size=display_size
+    ) or find_node_by_text(
+        nodes, ("Close app", "关闭应用"), display_size=display_size, exact=True
+    )
+    if close_btn is not None:
+        with contextlib.suppress(AdbError):
+            adb.tap(close_btn.cx, close_btn.cy)
+        sleep(0.5)
+    reset_app_process(adb, package_name, sleep, cooldown_seconds=1.0)
+    if is_app_error_dialog(_safe_focused_window(adb)):
+        with contextlib.suppress(AdbError):
+            adb.press(4)
+        sleep(0.4)
+
+
 def dismiss_foreign_overlay(
     adb: AdbClient,
     package_name: str,
@@ -45,10 +86,13 @@ def dismiss_foreign_overlay(
     focused: str | None = None,
     max_attempts: int = 2,
 ) -> bool:
-    """Dismiss non-app dialogs (e.g. launcher AddItemActivity) blocking automation."""
+    """Dismiss non-app dialogs (e.g. launcher AddItemActivity or ANR) blocking automation."""
     current = focused if focused is not None else _safe_focused_window(adb)
     if not is_foreign_window(current, package_name):
         return False
+    if is_app_error_dialog(current):
+        _dismiss_app_error(adb, package_name, display_size, sleep)
+        return True
     for _ in range(max_attempts):
         with contextlib.suppress(AdbError):
             adb.press(4)
@@ -56,9 +100,7 @@ def dismiss_foreign_overlay(
         current = _safe_focused_window(adb)
         if not is_foreign_window(current, package_name):
             return True
-        nodes: list[UiNode] = []
-        with contextlib.suppress(AdbError):
-            nodes = parse_ui_nodes(adb.dump_ui_xml())
+        nodes = _safe_ui_nodes(adb)
         btn = find_node_by_text(nodes, _DISMISS_LABELS, display_size=display_size, exact=True)
         if btn is not None:
             with contextlib.suppress(AdbError):
