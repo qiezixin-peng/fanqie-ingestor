@@ -92,7 +92,9 @@ class _FakeShareAdb:
         self.cache_cleared.append(package_name)
 
 
-def _share_config(*, search_results_seconds: float = 0.05) -> AndroidConfig:
+def _share_config(
+    *, search_results_seconds: float = 0.05, app_restart_every: int = 40
+) -> AndroidConfig:
     return AndroidConfig(
         extract_mode="share_link",
         app_start_seconds=0.01,
@@ -102,6 +104,7 @@ def _share_config(*, search_results_seconds: float = 0.05) -> AndroidConfig:
         share_timeout_seconds=1.0,
         poll_interval_seconds=0.01,
         cache_clean_every=0,
+        app_restart_every=app_restart_every,
     )
 
 
@@ -612,6 +615,180 @@ def test_find_player_share_target_avoids_c9a_widget_button_on_1080x2400() -> Non
         )
     )
     assert find_player_share_target(xml_avd, (1080, 2400), attempt=0) == (453, 1959)
+
+
+def test_adb_dump_ui_xml_accepts_255_and_force_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    xml_ok = _xml_doc(("底线", "", "", "android.widget.TextView", "[10,20][50,60]"))
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(cmd)
+        if "dump" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 255, stdout="UI hierchary dumped to: /sdcard/fq_ingestor_ui.xml\n", stderr=""
+            )
+        if "cat" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=xml_ok, stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("fanqie_ingestor.android.adb.subprocess.run", fake_run)
+    monkeypatch.setattr("fanqie_ingestor.android.adb.time.sleep", lambda _s: None)
+    client = AdbClient("adb", "emulator-5554")
+    assert "</hierarchy>" in client.dump_ui_xml(retries=0)
+    client.force_stop("com.xs.fm.lite")
+    assert any(cmd[-3:] == ["am", "force-stop", "com.xs.fm.lite"] for cmd in seen_cmds)
+    with pytest.raises(AdbError, match="无效的包名"):
+        client.force_stop("bad pkg")
+
+
+def test_open_share_sheet_recovers_from_foreign_launcher_overlay() -> None:
+    search_ok = _xml_doc(
+        ("底线", "", "", "android.widget.TextView", "[100,260][300,300]"),
+        ("桃之幺幺 · 热度8.2万", "", "", "android.widget.TextView", "[100,310][420,340]"),
+    )
+    player_single = _xml_doc(
+        ("", "", "", "android.view.ViewGroup", "[20,888][108,952]"),
+        ("", "", "", "android.view.ViewGroup", "[244,888][332,952]"),
+        ("", "", "com.xs.fm.lite:id/g43", "android.view.ViewGroup", "[467,888][628,952]"),
+    )
+    sheet_copy = _xml_doc(("复制链接", "", "", "android.widget.TextView", "[551,1000][647,1035]"))
+    pasted = _xml_doc(
+        (
+            "【音乐《底线》—桃之幺幺】👉https://m.novelfm.com/s/XUjcCinULcY/",
+            "", "com.xs.fm.lite:id/fp3", "android.widget.EditText", "[152,88][564,160]",
+        ),
+    )
+
+    class _OverlayPlayerAdb(_FakeShareAdb):
+        def __init__(self) -> None:
+            super().__init__([search_ok, player_single, sheet_copy, pasted])
+            self.overlay = False
+
+        def tap(self, x: int, y: int) -> None:
+            super().tap(x, y)
+            if len(self.taps) == 1:
+                self.overlay = True
+
+        def press(self, code: int) -> None:
+            super().press(code)
+            if code == 4:
+                self.overlay = False
+
+        def focused_window(self) -> str:
+            if self.overlay:
+                return (
+                    "mCurrentFocus=Window{b10 u0 com.google.android.apps.nexuslauncher/"
+                    "com.android.launcher3.dragndrop.AddItemActivity}"
+                )
+            return "mCurrentFocus=Window{e3 u0 com.xs.fm.lite/.AudioPlaySingleActivity}"
+
+    adb = _OverlayPlayerAdb()
+    locator = ShareLinkAndroidLocator(
+        _share_config(), adb=adb,  # type: ignore[arg-type]
+        resolve_url=lambda _u: "7709337678893812761", sleep=lambda _s: None,
+    )
+    cands = locator.locate(SongQuery(title="底线", artist="桃之幺幺"))
+    assert len(cands) == 1 and cands[0].book_id == "7709337678893812761"
+    assert adb.overlay is False and 4 in adb.pressed
+
+
+def test_search_overlay_retry_consecutive_not_found_and_restart() -> None:
+    overlay_xml = _xml_doc(("Cancel", "", "", "android.widget.Button", "[372,1100][603,1200]"))
+    search_ok = _xml_doc(
+        ("底线", "", "", "android.widget.TextView", "[100,260][300,300]"),
+        ("桃之幺幺 · 热度8.2万", "", "", "android.widget.TextView", "[100,310][420,340]"),
+    )
+    player_ui = _xml_doc(("分享", "", "", "android.widget.TextView", "[250,920][330,990]"))
+    sheet_copy = _xml_doc(("复制链接", "", "", "android.widget.TextView", "[551,1000][647,1035]"))
+    pasted = _xml_doc(
+        ("https://m.novelfm.com/s/XUjcCinULcY/", "", "com.xs.fm.lite:id/fp3",
+         "android.widget.EditText", "[152,88][564,160]"),
+    )
+
+    class _CancelTapOverlayAdb(_FakeShareAdb):
+        def __init__(self) -> None:
+            super().__init__([overlay_xml, overlay_xml, search_ok, player_ui, sheet_copy, pasted])
+            self.overlay = False
+            self.force_stopped: list[str] = []
+
+        def open_uri(self, uri: str, pkg: str) -> None:
+            super().open_uri(uri, pkg)
+            if len(self.opened_uris) == 1 and "search_cue=" in uri:
+                self.overlay = True
+
+        def tap(self, x: int, y: int) -> None:
+            super().tap(x, y)
+            if 372 <= x <= 603 and 1100 <= y <= 1200:
+                self.overlay = False
+
+        def focused_window(self) -> str:
+            if self.overlay:
+                return (
+                    "mCurrentFocus=Window{b10 u0 com.google.android.apps.nexuslauncher/"
+                    "com.android.launcher3.dragndrop.AddItemActivity}"
+                )
+            return ""
+
+        def force_stop(self, pkg: str) -> None:
+            self.force_stopped.append(pkg)
+
+    t = 0.0
+
+    def fake_clock() -> float:
+        nonlocal t
+        t += 0.1
+        return t
+
+    adb1 = _CancelTapOverlayAdb()
+    loc1 = ShareLinkAndroidLocator(
+        _share_config(search_results_seconds=0.05), adb=adb1,  # type: ignore[arg-type]
+        resolve_url=lambda _u: "7709337678893812761", sleep=lambda _s: None, clock=fake_clock,
+    )
+    res = loc1.locate(SongQuery(title="底线", artist="桃之幺幺"))
+    assert len(res) == 1 and res[0].book_id == "7709337678893812761"
+    assert (487, 1150) in adb1.taps and not adb1.overlay
+
+    class _EmptyMissAdb(_FakeShareAdb):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.force_stopped: list[str] = []
+
+        def force_stop(self, pkg: str) -> None:
+            self.force_stopped.append(pkg)
+
+    adb2 = _EmptyMissAdb()
+    loc2 = ShareLinkAndroidLocator(
+        _share_config(search_results_seconds=0.01, app_restart_every=2),
+        adb=adb2,  # type: ignore[arg-type]
+        sleep=lambda _s: None, clock=fake_clock,
+    )
+    for idx in range(3):
+        assert loc2.locate(SongQuery(title=f"缺失{idx}", artist="歌手")) == []
+    # locate #2 triggers app_restart_every=2, locate #3 triggers 3-consecutive not_found reset
+    assert adb2.force_stopped == ["com.xs.fm.lite", "com.xs.fm.lite"]
+    assert loc2._consecutive_not_found == 0
+
+
+def test_share_locator_share_error_triggers_ui_recovery() -> None:
+    search_ok = _xml_doc(
+        ("底线", "", "", "android.widget.TextView", "[100,260][300,300]"),
+        ("桃之幺幺 · 热度8.2万", "", "", "android.widget.TextView", "[100,310][420,340]"),
+    )
+
+    class _FailShareAdb(_FakeShareAdb):
+        def focused_window(self) -> str:
+            return (
+                "mCurrentFocus=Window{e3 u0 com.xs.fm.lite/"
+                "com.dragon.read.reader.speech.page.AudioPlaySingleActivity}"
+            )
+
+    adb = _FailShareAdb([search_ok])
+    locator = ShareLinkAndroidLocator(
+        _share_config(), adb=adb, sleep=lambda _s: None,  # type: ignore[arg-type]
+    )
+    with pytest.raises(IngestorError, match="未能打开歌曲分享面板"):
+        locator.locate(SongQuery(title="底线", artist="桃之幺幺"))
+    assert adb.pressed[-2:] == [127, 4]
 
 
 

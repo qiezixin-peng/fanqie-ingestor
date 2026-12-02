@@ -5,6 +5,7 @@ from pathlib import Path
 
 from fanqie_ingestor.config import IngestorConfig
 from fanqie_ingestor.engine import FanqieIngestor
+from fanqie_ingestor.lifecycle import OnDemandRuntimeManager
 from fanqie_ingestor.models import AlignStatus, Candidate, IngestorError, SongQuery
 from fanqie_ingestor.verifier import PublicPageVerifier
 
@@ -217,3 +218,60 @@ def test_engine_polite_pacing_skips_cache_hits(tmp_path: Path) -> None:
         res_b = ingestor.align_one(SongQuery(title="歌B", artist="歌手"))
         assert res_b.status is AlignStatus.ALIGNED
         assert sleeps == [4.0]
+
+
+def test_engine_use_cache_false_bypasses_public_catalog_and_wakes_runtime(
+    tmp_path: Path,
+) -> None:
+    events: list[list[str]] = []
+    b1 = "7709337678893812761"
+    cfg = IngestorConfig(
+        db_path=tmp_path / "nocache.sqlite3",
+        min_request_interval_seconds=0.0,
+        start_cmd="./start.sh",
+        stop_cmd="./stop.sh",
+    )
+    verifier = PublicPageVerifier(
+        fetch=_page_map_fetcher(tracks={b1: ("底线", "桃之幺幺", None)}),
+        min_interval_seconds=0.0,
+    )
+    locator = _FakeLocator(
+        mapping={"底线": [Candidate(book_id=b1, title="底线", artist="桃之幺幺")]}
+    )
+    runtime = OnDemandRuntimeManager(
+        start_cmd=cfg.start_cmd,
+        stop_cmd=cfg.stop_cmd,
+        runner=lambda argv, _t: events.append(argv),
+    )
+    q = SongQuery(title="底线", artist="桃之幺幺")
+    with FanqieIngestor(cfg, verifier=verifier, locator=locator, runtime=runtime) as ing:
+        # Warm both aligned_mappings and public_tracks, then stop runtime
+        first = ing.align_one(q, use_cache=True)
+        assert first.status is AlignStatus.ALIGNED and len(locator.calls) == 1
+        ing.runtime.stop_now()
+        assert ing.runtime.is_active is False
+        events.clear()
+        locator.calls.clear()
+
+        # Default use_cache=True uses aligned_mappings without waking runtime
+        cached = ing.align_one(q, use_cache=True)
+        assert cached.match_source == "cache"
+        assert events == [] and locator.calls == [] and ing.runtime.is_active is False
+
+        # use_cache=False skips both aligned_mappings and public_tracks, waking runtime + locator
+        forced = ing.align_one(q, use_cache=False)
+        assert forced.status is AlignStatus.ALIGNED
+        assert forced.match_source == "local_android"
+        assert events == [["./start.sh"]] and locator.calls == ["底线"]
+        assert ing.runtime.is_active is True
+
+    # catalog_only (locator=None) still searches public_tracks even when use_cache=False
+    cat_cfg = IngestorConfig(
+        db_path=tmp_path / "nocache.sqlite3",
+        locator_mode="catalog_only",
+        min_request_interval_seconds=0.0,
+    )
+    with FanqieIngestor(cat_cfg, verifier=verifier) as cat_ing:
+        cat_res = cat_ing.align_one(q, use_cache=False)
+        assert cat_res.status is AlignStatus.ALIGNED
+        assert cat_res.match_source == "public_catalog"

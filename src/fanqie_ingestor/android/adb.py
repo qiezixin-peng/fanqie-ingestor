@@ -206,7 +206,7 @@ class AdbClient:
                 output = self._run(
                     ("shell", "uiautomator", "dump", "--compressed", remote_path),
                     timeout_seconds=20.0,
-                    accepted_return_codes=(0, 1, 134, 135, 139),
+                    accepted_return_codes=(0, 1, 134, 135, 139, 255),
                     include_stderr=True,
                 )
                 last_output = output.strip()
@@ -244,6 +244,15 @@ class AdbClient:
             raise AdbError(f"无法解析 Android 屏幕尺寸: {output[:200]}")
         width, height = matches[-1]
         return int(width), int(height)
+
+    def force_stop(self, package_name: str) -> None:
+        if not re.fullmatch(r"[A-Za-z0-9_.]+", package_name):
+            raise AdbError(f"无效的包名: {package_name}")
+        self._run(
+            ("shell", "am", "force-stop", package_name),
+            timeout_seconds=10.0,
+            accepted_return_codes=(0, 1),
+        )
 
     def clear_app_cache(self, package_name: str) -> None:
         """Delete only disposable cache folders while preserving prefs/databases."""

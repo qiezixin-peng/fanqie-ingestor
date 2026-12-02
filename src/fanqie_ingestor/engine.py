@@ -157,17 +157,17 @@ class FanqieIngestor:
             if cached is not None:
                 return cached
 
-        catalog_cands, catalog_err = self._search_catalog_tier(query)
-        if is_unambiguous_match(catalog_cands):
-            result = build_aligned_result(
-                query,
-                catalog_cands[0],
-                catalog_cands,
-                match_source="public_catalog",
-                reason="公开曲库与身份核验命中",
-            )
-            self._persist_aligned(query, result)
-            return result
+        catalog_cands: tuple[EvaluatedCandidate, ...] = ()
+        catalog_err: IngestorError | None = None
+        if use_cache or self.locator is None:
+            catalog_cands, catalog_err = self._search_catalog_tier(query)
+            if is_unambiguous_match(catalog_cands):
+                result = build_aligned_result(
+                    query, catalog_cands[0], catalog_cands,
+                    match_source="public_catalog", reason="公开曲库与身份核验命中",
+                )
+                self._persist_aligned(query, result)
+                return result
 
         if self.locator is None:
             if catalog_cands:
@@ -265,12 +265,8 @@ class FanqieIngestor:
         book_id = book_from_id or book_from_url
         assert book_id is not None
         seed = Candidate(
-            book_id=book_id,
-            title=query.title.strip() or book_id,
-            artist=query.artist.strip() or "",
-            album=query.album,
-            version=query.version,
-            source="known_id",
+            book_id=book_id, title=query.title.strip() or book_id, artist=query.artist.strip(),
+            album=query.album, version=query.version, source="known_id",
         )
         evaluated, verify_err = self._evaluate(
             [seed], query, "known_id", min_confidence=0.0, max_items=1
@@ -280,12 +276,12 @@ class FanqieIngestor:
             return error_result(query, verify_err)
         top = evaluated[0]
         if not query.title.strip() or not query.artist.strip() or top.auto_confirmable:
-            result = build_aligned_result(
+            res = build_aligned_result(
                 query, top, evaluated, match_source="known_id", reason="已知番茄标识核验通过"
             )
             if query.title.strip() and query.artist.strip():
-                self._persist_aligned(query, result)
-            return result
+                self._persist_aligned(query, res)
+            return res
         return needs_review_result(query, evaluated, "已知 ID 公开页校验未达到自动确认阈值")
 
     def _search_catalog_tier(
@@ -303,10 +299,8 @@ class FanqieIngestor:
                 except IngestorError:
                     continue
                 self.store.upsert_author(
-                    author_id,
-                    artist_name=author_name or query.artist,
-                    has_more=has_more,
-                    mark_synced=True,
+                    author_id, artist_name=author_name or query.artist,
+                    has_more=has_more, mark_synced=True,
                 )
                 self.store.upsert_public_tracks(tracks, source_kind="author", priority=2)
                 self._mark_author_synced(author_id)

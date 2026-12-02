@@ -29,6 +29,7 @@ class AndroidConfig:
     poll_interval_seconds: float = 0.4
     metadata_timeout_seconds: float = 1.5
     cache_clean_every: int = 25
+    app_restart_every: int = 40
     blind_tap_fallback: bool = False
 
     @classmethod
@@ -81,6 +82,9 @@ class AndroidConfig:
             ),
             cache_clean_every=_env_int(
                 "FANQIE_ANDROID_CACHE_CLEAN_EVERY", 25, minimum=0, maximum=1000
+            ),
+            app_restart_every=_env_int(
+                "FANQIE_ANDROID_APP_RESTART_EVERY", 40, minimum=0, maximum=1000
             ),
             blind_tap_fallback=_env_bool("FANQIE_ANDROID_BLIND_TAP_FALLBACK", False),
         )

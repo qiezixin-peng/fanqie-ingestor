@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import contextlib
-import re
 import time
 from collections.abc import Callable
 from urllib.parse import urljoin, urlparse
@@ -13,6 +12,13 @@ from ..links import extract_book_id
 from ..matching import strip_search_parentheticals
 from ..models import Candidate, IngestorError, SongQuery
 from .adb import AdbClient, AdbError
+from .share_recovery import (
+    dismiss_foreign_overlay,
+    is_foreign_window,
+    read_player_nodes,
+    recover_ui_state,
+    reset_app_process,
+)
 from .ui_helpers import search_cue, search_deeplink_uri
 from .ui_xml import (
     UiNode,
@@ -25,7 +31,6 @@ from .ui_xml import (
     find_node_by_text,
     find_player_share_target,
     find_song_node,
-    parse_dumpsys_view_hierarchy,
     parse_ui_nodes,
 )
 
@@ -94,6 +99,10 @@ def resolve_share_url_to_book_id(
     )
 
 
+def _share_err(message: str) -> IngestorError:
+    return IngestorError(message, error_code="share_link_extract_failed", retryable=True)
+
+
 def _validate_share_host(url: str) -> None:
     parsed = urlparse(url)
     host = (parsed.hostname or "").casefold()
@@ -132,20 +141,29 @@ class ShareLinkAndroidLocator:
         self._clock = clock
         self._display_size: tuple[int, int] | None = None
         self._locate_count = 0
+        self._consecutive_not_found = 0
 
     def close(self) -> None:
         self._display_size = None
+        self._consecutive_not_found = 0
 
     def locate(self, query: SongQuery) -> list[Candidate]:
         try:
             adb, display_size = self._ensure_device()
             return self._locate_with_adb(query, adb, display_size)
+        except IngestorError as exc:
+            if self._adb is not None and exc.error_code != "search_verification_required":
+                self._recover_ui(self._adb)
+            raise
         except AdbError as exc:
             if self._adb is not None:
-                self._leave_player_if_focused(self._adb)
-            raise IngestorError(
-                str(exc), error_code="locator_adb_failed", retryable=True
-            ) from exc
+                self._recover_ui(self._adb)
+            raise IngestorError(str(exc), error_code="locator_adb_failed", retryable=True) from exc
+
+    def _recover_ui(self, adb: AdbClient) -> None:
+        recover_ui_state(
+            adb, self.config.package_name, self._display_size or (1080, 2400), self._sleep
+        )
 
     def _ensure_device(self) -> tuple[AdbClient, tuple[int, int]]:
         if self._adb is None:
@@ -159,39 +177,50 @@ class ShareLinkAndroidLocator:
             if callable(disable_fn):
                 disable_fn()
             self._display_size = adb.display_size()
+        dismiss_foreign_overlay(adb, self.config.package_name, self._display_size, self._sleep)
         return adb, self._display_size
+
+    def _search_target(
+        self, adb: AdbClient, cue: str, title: str, artist: str,
+        display_size: tuple[int, int], timeout: float,
+    ) -> tuple[int, int] | None:
+        adb.open_uri(search_deeplink_uri(cue), self.config.package_name)
+        return self._wait_for_song_target(adb, title, artist, display_size, timeout_seconds=timeout)
 
     def _locate_with_adb(
         self, query: SongQuery, adb: AdbClient, display_size: tuple[int, int]
     ) -> list[Candidate]:
         primary_query = search_cue(query.title, query.artist)
-        adb.open_uri(search_deeplink_uri(primary_query), self.config.package_name)
         used_fallback = False
-        result_target = self._wait_for_song_target(
-            adb,
-            query.title,
-            query.artist,
-            display_size,
-            timeout_seconds=self.config.search_results_seconds,
+        result_target = self._search_target(
+            adb, primary_query, query.title, query.artist,
+            display_size, self.config.search_results_seconds,
         )
+        if result_target is None and dismiss_foreign_overlay(
+            adb, self.config.package_name, display_size, self._sleep
+        ):
+            result_target = self._search_target(
+                adb, primary_query, query.title, query.artist,
+                display_size, self.config.search_results_seconds,
+            )
         if result_target is None:
             stripped_title = strip_search_parentheticals(query.title)
             fallback_query = search_cue(stripped_title, query.artist)
             if stripped_title and fallback_query and fallback_query != primary_query:
-                adb.open_uri(search_deeplink_uri(fallback_query), self.config.package_name)
-                result_target = self._wait_for_song_target(
-                    adb,
-                    stripped_title,
-                    query.artist,
-                    display_size,
-                    timeout_seconds=self.config.fallback_search_seconds,
+                result_target = self._search_target(
+                    adb, fallback_query, stripped_title, query.artist,
+                    display_size, self.config.fallback_search_seconds,
                 )
-                if result_target is not None:
-                    used_fallback = True
+                used_fallback = result_target is not None
         if result_target is None:
+            self._consecutive_not_found += 1
             with contextlib.suppress(AdbError):
                 adb.press(4)
             self._after_locate(adb)
+            if self._consecutive_not_found >= 3:
+                wait = min(2.0, self.config.app_start_seconds)
+                reset_app_process(adb, self.config.package_name, self._sleep, cooldown_seconds=wait)
+                self._consecutive_not_found = 0
             return []
 
         adb.tap(*result_target)
@@ -202,12 +231,9 @@ class ShareLinkAndroidLocator:
         clipboard_text = self._extract_share_text(adb, display_size)
         share_url = extract_share_url(clipboard_text)
         if share_url is None:
-            raise IngestorError(
-                "未能从分享复制链接获取歌曲短链",
-                error_code="share_link_extract_failed",
-                retryable=True,
-            )
+            raise _share_err("未能从分享复制链接获取歌曲短链")
         book_id = self._resolve_url(share_url)
+        self._consecutive_not_found = 0
         with contextlib.suppress(AdbError):
             adb.press(4)
         self._after_locate(adb)
@@ -216,17 +242,12 @@ class ShareLinkAndroidLocator:
         method = "fallback-stripped-search" if used_fallback else "auto-search-deeplink"
         return [
             Candidate(
-                book_id=book_id,
-                title=hint_title or query.title,
-                artist=hint_artist or query.artist,
-                album=query.album,
-                version=query.version,
-                source="android_share_link",
+                book_id=book_id, title=hint_title or query.title,
+                artist=hint_artist or query.artist, album=query.album,
+                version=query.version, source="android_share_link",
                 evidence={
-                    "source": "android-share-link",
-                    "package": self.config.package_name,
-                    "method": method,
-                    "share_url": share_url,
+                    "source": "android-share-link", "package": self.config.package_name,
+                    "method": method, "share_url": share_url,
                 },
             )
         ]
@@ -276,35 +297,19 @@ class ShareLinkAndroidLocator:
                 if copy_node is not None:
                     break
         if copy_node is None:
-            raise IngestorError(
-                "未能在分享面板找到复制链接按钮",
-                error_code="share_link_extract_failed",
-                retryable=True,
-            )
+            raise _share_err("未能在分享面板找到复制链接按钮")
         adb.tap(copy_node.cx, copy_node.cy)
         self._sleep(0.6)
         return self._read_clipboard_via_search_box(adb, display_size)
 
-    def _read_player_nodes(self, adb: AdbClient, focused: str) -> list[UiNode]:
-        comp_match = re.search(rf"{re.escape(self.config.package_name)}/[A-Za-z0-9_.$]+", focused)
-        component = comp_match.group(0) if comp_match else None
-        dumpsys_fn = getattr(adb, "dumpsys_activity", None)
-        if callable(dumpsys_fn):
-            with contextlib.suppress(AdbError):
-                raw = dumpsys_fn(component)
-                if isinstance(raw, str):
-                    nodes = parse_dumpsys_view_hierarchy(raw)
-                    if nodes and (
-                        find_node_by_id_suffix(nodes, ":id/g43") is not None
-                        or find_node_by_id_suffix(nodes, ":id/d67") is not None
-                        or any(node.clickable for node in nodes)
-                    ):
-                        return nodes
-        return parse_ui_nodes(adb.dump_ui_xml())
-
     def _open_share_sheet(self, adb: AdbClient, display_size: tuple[int, int]) -> list[UiNode]:
         for attempt in range(2):
             focused = adb.focused_window()
+            if is_foreign_window(focused, self.config.package_name):
+                dismiss_foreign_overlay(
+                    adb, self.config.package_name, display_size, self._sleep, focused=focused
+                )
+                focused = adb.focused_window()
             if "SearchActivity" in focused:
                 search_nodes = parse_ui_nodes(adb.dump_ui_xml())
                 adb.tap(*find_mini_player_target(search_nodes, display_size))
@@ -312,7 +317,7 @@ class ShareLinkAndroidLocator:
                 with contextlib.suppress(AdbError):
                     adb.press(127)
                 focused = adb.focused_window()
-            player_nodes = self._read_player_nodes(adb, focused)
+            player_nodes = read_player_nodes(adb, self.config.package_name, focused)
             if attempt == 0:
                 pause_node = find_node_by_id_suffix(
                     player_nodes, ":id/ewx", display_size=display_size
@@ -328,9 +333,7 @@ class ShareLinkAndroidLocator:
                 for label in _SHARE_SHEET_MARKERS
             ):
                 return sheet_nodes
-        raise IngestorError(
-            "未能打开歌曲分享面板", error_code="share_link_extract_failed", retryable=True
-        )
+        raise _share_err("未能打开歌曲分享面板")
 
     def _read_clipboard_via_search_box(
         self, adb: AdbClient, display_size: tuple[int, int]
@@ -357,20 +360,13 @@ class ShareLinkAndroidLocator:
         self._sleep(0.4)
         return find_edit_text_value(parse_ui_nodes(adb.dump_ui_xml()))
 
-    def _leave_player_if_focused(self, adb: AdbClient) -> None:
-        with contextlib.suppress(AdbError):
-            adb.press(127)
-        focused = ""
-        with contextlib.suppress(AdbError):
-            focused = adb.focused_window()
-        if "AudioPlaySingleActivity" in focused:
-            with contextlib.suppress(AdbError):
-                adb.press(4)
-
     def _after_locate(self, adb: AdbClient) -> None:
-        self._leave_player_if_focused(adb)
+        self._recover_ui(adb)
         self._locate_count += 1
         every = self.config.cache_clean_every
         if every > 0 and self._locate_count % every == 0:
             with contextlib.suppress(AdbError):
                 adb.clear_app_cache(self.config.package_name)
+        restart_every = self.config.app_restart_every
+        if restart_every > 0 and self._locate_count % restart_every == 0:
+            reset_app_process(adb, self.config.package_name, self._sleep)
