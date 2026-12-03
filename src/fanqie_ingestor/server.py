@@ -258,6 +258,7 @@ def create_app(
             "error": sum(r.status is AlignStatus.ERROR for r in results),
             "aborted": aborted,
             "abort_reason": abort_reason,
+            "circuit_open": bool(active_ingestor.circuit.snapshot()["circuit_open"]),
             "results": [r.to_dict() for r in results],
         }
 

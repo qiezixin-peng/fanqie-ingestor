@@ -72,7 +72,7 @@ systemctl --user status fanqie-ingestor.service
 ```json
 {
   "status": "ok",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "locator_mode": "local_android",
   "extract_mode": "share_link",
   "verify_public_page": true,
@@ -139,7 +139,7 @@ systemctl --user status fanqie-ingestor.service
 - 完整走完定位流程后的 `not_found` / `needs_review` 会写入内存短 TTL 未命中缓存（默认 `FANQIE_INGEST_MISS_CACHE_TTL_SECONDS=600`，`use_cache=false` 可绕过，绝不缓存 `error`）。
 
 ### `POST /v1/align/batch`（有界批量入库，1–50 首）
-请求体：`{"items": [<AlignRequestItem>, ...], "use_cache": true, "allow_android": true}`；支持按请求与条目合并控制 `use_cache` / `allow_android`。
+请求体：`{"items": [<AlignRequestItem>, ...], "use_cache": true, "allow_android": true}`；支持按请求与条目合并控制 `use_cache` / `allow_android`。响应额外包含进程级 `circuit_open` 字段，便于调用方在混合批（含已知 SID 与搜索）部分放行时仍能准确感知熔断状态。
 
 ### `POST /v1/runtime/start` & `POST /v1/runtime/stop`
 显式预热或关闭底层 AVD（走 `android_lock`，忙时返回 `503` + `Retry-After: 5`）。
@@ -169,3 +169,5 @@ systemctl --user status fanqie-ingestor.service
 - `no_title_no_singer_match`：歌名与歌手均未达标
 - `ambiguous_candidates`：多高分候选分差不足
 - `android_disabled`：请求指定 `allow_android=false` 且离线 tier 未命中
+
+> **联调数据库隔离建议**：`:8082` 联调跑测试表前，建议先执行 `mkdir -p data/8082-test && cp data/monday-prod/ingestor.sqlite3 data/8082-test/ingestor.sqlite3` 并调整 `FANQIE_INGEST_DB_PATH` 到测试库路径，避免测试脏数据写入周一生产缓存。

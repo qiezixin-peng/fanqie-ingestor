@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Sequence
 
 from .evaluation import (
@@ -44,6 +45,7 @@ class CatalogCoordinator:
         self.verify_public_page = verify_public_page
         self.author_sync_ttl_seconds = author_sync_ttl_seconds
         self._clock = clock
+        self._author_sync_lock = threading.Lock()
         self._author_synced_at: dict[str, float] = {}
 
     def try_known_identifier(self, query: SongQuery) -> AlignResult | None:
@@ -200,10 +202,12 @@ class CatalogCoordinator:
     def _is_author_sync_due(self, author_id: str) -> bool:
         if self.author_sync_ttl_seconds <= 0:
             return True
-        last = self._author_synced_at.get(author_id)
-        return last is None or (self._clock() - last) >= self.author_sync_ttl_seconds
+        with self._author_sync_lock:
+            last = self._author_synced_at.get(author_id)
+            return last is None or (self._clock() - last) >= self.author_sync_ttl_seconds
 
     def _mark_author_synced(self, author_id: str) -> None:
-        if len(self._author_synced_at) > 1000:
-            self._author_synced_at.clear()
-        self._author_synced_at[author_id] = self._clock()
+        with self._author_sync_lock:
+            if len(self._author_synced_at) > 1000:
+                self._author_synced_at.clear()
+            self._author_synced_at[author_id] = self._clock()

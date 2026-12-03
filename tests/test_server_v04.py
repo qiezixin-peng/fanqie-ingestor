@@ -230,6 +230,29 @@ def test_process_circuit_breaker_cooldown_reset_and_light_bypass(tmp_path: Path)
             track = client.get(f"/v1/tracks/{b_known}", headers=headers)
             assert track.status_code == 200 and track.json()["book_id"] == b_known
 
+            # Mixed /v1/align/batch exposes circuit_open=True while letting known_id succeed
+            batch_open = client.post(
+                "/v1/align/batch",
+                headers=headers,
+                json={
+                    "items": [
+                        {"request_id": "m1", "title": "歌X", "artist": "AX"},
+                        {
+                            "request_id": "m2",
+                            "title": "底线",
+                            "artist": "桃之幺幺",
+                            "known_book_id": b_known,
+                        },
+                    ]
+                },
+            )
+            assert batch_open.status_code == 200
+            bo = batch_open.json()
+            assert bo["circuit_open"] is True and bo["aborted"] is False
+            assert bo["aligned"] == 1 and bo["error"] == 1
+            assert bo["results"][0]["error_code"] == "circuit_open"
+            assert events == []
+
             # 3) Cooldown expiry auto-resets circuit; consecutive errors open at threshold=2
             now[0] += 31.0
             locator.fail_code = "locator_adb_failed"
@@ -252,6 +275,14 @@ def test_process_circuit_breaker_cooldown_reset_and_light_bypass(tmp_path: Path)
             assert client.get("/v1/health", headers=headers).json()["circuit_open"] is True
             reset_res = client.post("/v1/circuit/reset", headers=headers)
             assert reset_res.status_code == 200 and reset_res.json()["circuit_open"] is False
+            batch_closed = client.post(
+                "/v1/align/batch",
+                headers=headers,
+                json={"items": [{"title": "底线", "artist": "桃之幺幺", "known_book_id": b_known}]},
+            )
+            assert batch_closed.status_code == 200
+            assert batch_closed.json()["circuit_open"] is False
+            assert batch_closed.json()["aligned"] == 1
     finally:
         ingestor.close()
 
@@ -526,3 +557,27 @@ def test_miss_reason_enums_legacy_json_defaults_and_allow_sources(
     loaded = store.get_batch_item("b-legacy", "row:1")
     store.close()
     assert loaded is not None and loaded.retryable is False and loaded.miss_reason is None
+
+
+def test_catalog_coordinator_author_sync_thread_safe(tmp_path: Path) -> None:
+    cfg = IngestorConfig(
+        db_path=tmp_path / "threads.sqlite3",
+        verify_public_page=False,
+        author_sync_ttl_seconds=300.0,
+    )
+    with FanqieIngestor(cfg, locator=None) as ing:
+        errors: list[BaseException] = []
+
+        def _worker(tid: int) -> None:
+            try:
+                for idx in range(250):
+                    aid = f"{tid:02d}{idx:012d}"
+                    ing._catalog._mark_author_synced(aid)
+                    ing._catalog._is_author_sync_due(aid)
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(_worker, range(8)))
+        assert errors == []
+        assert len(ing._catalog._author_synced_at) <= 1001
