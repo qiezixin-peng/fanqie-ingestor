@@ -52,6 +52,41 @@ def has_foreign_overlay(adb: AdbClient, package_name: str) -> bool:
     return is_foreign_window(_safe_focused_window(adb), package_name)
 
 
+def is_search_window_missing(adb: AdbClient, package_name: str) -> bool:
+    """Return True when focus sits on Main/Splash instead of SearchActivity."""
+    focused = _safe_focused_window(adb)
+    if not focused.strip() or package_name not in focused:
+        return False
+    focus_lines = [
+        line for line in focused.splitlines()
+        if "mCurrentFocus" in line and "mCurrentFocus=null" not in line
+    ]
+    lines = focus_lines or [focused]
+    return any(
+        package_name in line
+        and ("MainFragmentActivity" in line or "SplashActivity" in line)
+        for line in lines
+    )
+
+
+def should_exit_search_poll(adb: AdbClient, package_name: str, *, elapsed: float) -> bool:
+    """Exit result polling early on foreign overlay or Splash->MainFragment redirect."""
+    return has_foreign_overlay(adb, package_name) or (
+        elapsed >= 2.0 and is_search_window_missing(adb, package_name)
+    )
+
+
+def recover_failed_search(
+    adb: AdbClient,
+    package_name: str,
+    display_size: tuple[int, int],
+    sleep: Callable[[float], None],
+) -> bool:
+    """Return True when search should retry (overlay cleared or app returned to Main/Splash)."""
+    dismissed = dismiss_foreign_overlay(adb, package_name, display_size, sleep)
+    return dismissed or is_search_window_missing(adb, package_name)
+
+
 def _safe_focused_window(adb: AdbClient) -> str:
     with contextlib.suppress(AdbError):
         return adb.focused_window()
@@ -282,7 +317,7 @@ def ensure_app_running(
             timeout_seconds=ready_timeout,
         )
         if app_start_seconds >= 1.0:
-            sleep(1.5)
+            sleep(2.5)
     return launched
 
 

@@ -19,8 +19,10 @@ from .share_recovery import (
     is_foreign_window,
     read_clipboard_via_search_box,
     read_player_nodes,
+    recover_failed_search,
     recover_ui_state,
     reset_app_process,
+    should_exit_search_poll,
 )
 from .ui_helpers import search_cue, search_deeplink_uri
 from .ui_xml import (
@@ -169,12 +171,8 @@ class ShareLinkAndroidLocator:
 
     def _ensure_app_running(self, adb: AdbClient) -> None:
         ensure_app_running(
-            adb,
-            self.config.package_name,
-            self.config.activity_name,
-            app_start_seconds=self.config.app_start_seconds,
-            clock=self._clock,
-            sleep=self._sleep,
+            adb, self.config.package_name, self.config.activity_name,
+            app_start_seconds=self.config.app_start_seconds, clock=self._clock, sleep=self._sleep,
         )
 
     def _ensure_device(self) -> tuple[AdbClient, tuple[int, int]]:
@@ -207,7 +205,7 @@ class ShareLinkAndroidLocator:
             adb, primary_query, query.title, query.artist,
             display_size, self.config.search_results_seconds,
         )
-        if result_target is None and dismiss_foreign_overlay(
+        if result_target is None and recover_failed_search(
             adb, self.config.package_name, display_size, self._sleep
         ):
             self._ensure_app_running(adb)
@@ -292,7 +290,9 @@ class ShareLinkAndroidLocator:
             match = find_song_node(nodes, title, artist, display_size=display_size)
             if match is not None:
                 return match
-            if has_foreign_overlay(adb, self.config.package_name):
+            if should_exit_search_poll(
+                adb, self.config.package_name, elapsed=self._clock() - started
+            ):
                 return None
             ui_err = detect_search_ui_error(nodes, display_size=display_size)
             if ui_err is not None:

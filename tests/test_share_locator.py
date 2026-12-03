@@ -1201,8 +1201,52 @@ def test_wait_for_app_ready_exits_early_on_add_item_activity() -> None:
         sleep=lambda secs: now.__setitem__(0, now[0] + secs),
     )
     assert launched is True
-    assert now[0] <= 6.0
-    assert now[0] == 5.5
+    assert now[0] <= 10.0
+    assert now[0] == 6.5
+
+
+def test_search_retries_when_cold_boot_deeplink_redirects_to_main_activity() -> None:
+    home_xml = _xml_doc(("听歌", "", "", "android.widget.TextView", "[100,260][300,300]"))
+    search_ok = _xml_doc(
+        ("底线", "", "", "android.widget.TextView", "[100,260][300,300]"),
+        ("桃之幺幺 · 热度8.2万", "", "", "android.widget.TextView", "[100,310][420,340]"),
+    )
+    player_ui = _xml_doc(("分享", "", "", "android.widget.TextView", "[250,920][330,990]"))
+    sheet_copy = _xml_doc(("复制链接", "", "", "android.widget.TextView", "[551,1000][647,1035]"))
+    pasted = _xml_doc(
+        (
+            "https://m.novelfm.com/s/XUjcCinULcY/",
+            "",
+            "com.xs.fm.lite:id/fp3",
+            "android.widget.EditText",
+            "[152,88][564,160]",
+        ),
+    )
+
+    class _MainRedirectAdb(_FakeShareAdb):
+        def __init__(self) -> None:
+            super().__init__([home_xml, home_xml, search_ok, player_ui, sheet_copy, pasted])
+
+        def focused_window(self) -> str:
+            if len(self.opened_uris) == 1:
+                return (
+                    "mCurrentFocus=Window{a1 u0 com.xs.fm.lite/"
+                    "com.dragon.read.pages.main.MainFragmentActivity}"
+                )
+            return "mCurrentFocus=Window{a2 u0 com.xs.fm.lite/.AudioPlaySingleActivity}"
+
+    now = [0.0]
+    adb = _MainRedirectAdb()
+    locator = ShareLinkAndroidLocator(
+        _share_config(search_results_seconds=10.0),
+        adb=adb,  # type: ignore[arg-type]
+        resolve_url=lambda _u: "7709337678893812761",
+        sleep=lambda secs: now.__setitem__(0, now[0] + secs),
+        clock=lambda: now[0],
+    )
+    res = locator.locate(SongQuery(title="底线", artist="桃之幺幺"))
+    assert len(res) == 1 and res[0].book_id == "7709337678893812761"
+    assert len(adb.opened_uris) >= 2
 
 
 

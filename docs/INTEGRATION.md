@@ -72,7 +72,7 @@ systemctl --user status fanqie-ingestor.service
 ```json
 {
   "status": "ok",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "locator_mode": "local_android",
   "extract_mode": "share_link",
   "verify_public_page": true,
