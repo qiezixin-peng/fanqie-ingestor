@@ -76,7 +76,10 @@ class AdbClient:
         ).strip()
         if pid:
             return False
-        self.run(("shell", "am", "start", "-n", f"{package_name}/{activity_name}"))
+        self.run(
+            ("shell", "am", "start", "-n", f"{package_name}/{activity_name}"),
+            timeout_seconds=max(45.0, self.timeout_seconds),
+        )
         return True
 
     def device_state(self) -> str:
@@ -121,7 +124,8 @@ class AdbClient:
                 "-d",
                 remote_shell_uri,
                 package_name,
-            )
+            ),
+            timeout_seconds=max(30.0, self.timeout_seconds),
         )
 
     def press(self, keycode: int) -> None:

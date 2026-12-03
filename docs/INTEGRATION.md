@@ -18,6 +18,9 @@
 # 可选：端到端验证未命中缓存时按需拉起 AVD，并通过 POST /v1/runtime/stop 关闭 AVD
 ./scripts/serve-smoke.sh --live-miss "底线" "桃之幺幺"
 
+# 完整端到端自检（额外覆盖错误令牌、/v1/stats、/v1/resolve、/v1/align/batch 与熔断未触发）
+./scripts/serve-smoke.sh --live-miss "底线" "桃之幺幺" --full
+
 # 优雅停止 HTTP 服务并确保底层 AVD 同步关机（0 MB 空闲内存）
 ./scripts/serve-stop.sh
 ```
@@ -40,7 +43,7 @@
 ```json
 {
   "status": "ok",
-  "version": "0.3.0",
+  "version": "0.3.4",
   "locator_mode": "local_android",
   "extract_mode": "share_link",
   "verify_public_page": true,

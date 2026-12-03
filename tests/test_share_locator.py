@@ -988,5 +988,84 @@ def test_wait_for_song_target_retries_transient_null_root_node() -> None:
     assert adb.dump_calls >= 2
 
 
+def test_adb_start_app_and_open_uri_extended_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[list[str], float]] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append((cmd, float(kwargs["timeout"])))  # type: ignore[arg-type]
+        if "pidof" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="Starting: Intent", stderr="")
+
+    monkeypatch.setattr("fanqie_ingestor.android.adb.subprocess.run", fake_run)
+    default_client = AdbClient("adb", "emulator-5554")
+    assert default_client.start_app("com.xs.fm.lite", ".SplashActivity") is True
+    default_client.open_uri("novelfm8661://search", "com.xs.fm.lite")
+    assert calls[0][1] == 20.0
+    assert calls[1][1] == 45.0
+    assert calls[2][1] == 30.0
+
+    calls.clear()
+    slow_client = AdbClient("adb", "emulator-5554", timeout_seconds=60.0)
+    assert slow_client.start_app("com.xs.fm.lite", ".SplashActivity") is True
+    slow_client.open_uri("novelfm8661://search", "com.xs.fm.lite")
+    assert calls[1][1] == 60.0
+    assert calls[2][1] == 60.0
+
+
+def test_periodic_restart_applies_cooldown() -> None:
+    search_ok = _xml_doc(
+        ("底线", "", "", "android.widget.TextView", "[100,260][300,300]"),
+        ("桃之幺幺 · 热度8.2万", "", "", "android.widget.TextView", "[100,310][420,340]"),
+    )
+    player_ui = _xml_doc(("分享", "", "", "android.widget.TextView", "[250,920][330,990]"))
+    sheet_copy = _xml_doc(("复制链接", "", "", "android.widget.TextView", "[551,1000][647,1035]"))
+    pasted = _xml_doc(
+        (
+            "https://m.novelfm.com/s/XUjcCinULcY/",
+            "",
+            "com.xs.fm.lite:id/fp3",
+            "android.widget.EditText",
+            "[152,88][564,160]",
+        ),
+    )
+
+    class _RestartLogAdb(_FakeShareAdb):
+        def __init__(self) -> None:
+            super().__init__([search_ok, player_ui, sheet_copy, pasted] * 2)
+            self.events: list[str] = []
+
+        def force_stop(self, pkg: str) -> None:
+            self.events.append(f"force_stop:{pkg}")
+
+    adb = _RestartLogAdb()
+    cfg = AndroidConfig(
+        extract_mode="share_link",
+        app_start_seconds=4.0,
+        search_results_seconds=0.05,
+        fallback_search_seconds=0.05,
+        result_open_seconds=0.01,
+        share_timeout_seconds=1.0,
+        poll_interval_seconds=0.01,
+        cache_clean_every=0,
+        app_restart_every=2,
+    )
+
+    def _sleep(secs: float) -> None:
+        adb.events.append(f"sleep:{secs:.2f}")
+
+    locator = ShareLinkAndroidLocator(
+        cfg,
+        adb=adb,  # type: ignore[arg-type]
+        resolve_url=lambda _u: "7709337678893812761",
+        sleep=_sleep,
+    )
+    for idx in range(2):
+        res = locator.locate(SongQuery(title="底线", artist="桃之幺幺", request_id=str(idx)))
+        assert len(res) == 1 and res[0].book_id == "7709337678893812761"
+    stop_idx = adb.events.index("force_stop:com.xs.fm.lite")
+    assert adb.events[stop_idx + 1] == "sleep:1.50"
+
+
 
 

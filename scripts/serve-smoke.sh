@@ -8,6 +8,7 @@ CACHED_TITLE="底线"
 CACHED_ARTIST="桃之幺幺"
 LIVE_TITLE=""
 LIVE_ARTIST=""
+FULL_MODE=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -24,9 +25,13 @@ while [ "$#" -gt 0 ]; do
       LIVE_ARTIST="${3:?Missing artist for --live-miss}"
       shift 3
       ;;
+    --full)
+      FULL_MODE=1
+      shift 1
+      ;;
     *)
       echo "Unknown option: $1" >&2
-      echo "Usage: $0 [--cached-title TITLE] [--cached-artist ARTIST] [--live-miss TITLE ARTIST]" >&2
+      echo "Usage: $0 [--cached-title TITLE] [--cached-artist ARTIST] [--live-miss TITLE ARTIST] [--full]" >&2
       exit 2
       ;;
   esac
@@ -55,11 +60,11 @@ if [ "$CHECK_HOST" = "0.0.0.0" ]; then
   CHECK_HOST="127.0.0.1"
 fi
 
-"$BASE_DIR/.venv/bin/python" - "$CHECK_HOST" "$PORT" "$TOKEN" "$CACHED_TITLE" "$CACHED_ARTIST" "$LIVE_TITLE" "$LIVE_ARTIST" <<'PY'
+"$BASE_DIR/.venv/bin/python" - "$CHECK_HOST" "$PORT" "$TOKEN" "$CACHED_TITLE" "$CACHED_ARTIST" "$LIVE_TITLE" "$LIVE_ARTIST" "$FULL_MODE" <<'PY'
 import sys
 import httpx
 
-host, port, token, cached_title, cached_artist, live_title, live_artist = sys.argv[1:8]
+host, port, token, cached_title, cached_artist, live_title, live_artist, full_mode = sys.argv[1:9]
 base_url = f"http://{host}:{port}"
 headers = {"X-Ingestor-Token": token}
 
@@ -86,6 +91,35 @@ with httpx.Client(base_url=base_url, timeout=180.0, trust_env=False) as client:
     assert after_cache["runtime_active"] is False, f"expected runtime_active=False on cache hit: {after_cache}"
     print(f"OK cache_hit status={c_json['status']} book_id={c_json['book_id']} runtime_active={after_cache['runtime_active']}")
 
+    if full_mode == "1":
+        bad_auth = client.get("/v1/health", headers={"X-Ingestor-Token": "invalid-smoke-token"})
+        assert bad_auth.status_code == 403, f"expected 403 on bad token, got {bad_auth.status_code}"
+
+        stats_res = client.get("/v1/stats", headers=headers)
+        assert stats_res.status_code == 200, f"stats failed: {stats_res.status_code} {stats_res.text}"
+        stats_data = stats_res.json().get("stats", {})
+        assert isinstance(stats_data.get("aligned_mappings"), int), stats_res.json()
+
+        compat = client.post(
+            "/v1/resolve",
+            headers={"X-Resolver-Token": token},
+            json={
+                "protocol_version": 1,
+                "song": {"song_id": "smoke-compat", "title": cached_title, "artists": cached_artist},
+            },
+        )
+        assert compat.status_code == 200, f"compat resolve failed: {compat.status_code} {compat.text}"
+        cp_json = compat.json()
+        assert cp_json["protocol_version"] == 1, cp_json
+        assert cp_json["status"] == "aligned", cp_json
+        assert cp_json["book_id"] == c_json["book_id"], cp_json
+        after_compat = client.get("/v1/health", headers=headers).json()
+        assert after_compat["runtime_active"] is False, after_compat
+        print(
+            f"OK full_preflight bad_auth=403 stats_aligned={stats_data['aligned_mappings']} "
+            f"compat_book_id={cp_json['book_id']} runtime_active={after_compat['runtime_active']}"
+        )
+
     if live_title and live_artist:
         live = client.post(
             "/v1/align",
@@ -99,9 +133,52 @@ with httpx.Client(base_url=base_url, timeout=180.0, trust_env=False) as client:
         assert after_live["runtime_active"] is True, f"expected runtime_active=True after live locate: {after_live}"
         print(f"OK live_miss status={l_json['status']} book_id={l_json['book_id']} runtime_active={after_live['runtime_active']}")
 
+        if full_mode == "1":
+            batch = client.post(
+                "/v1/align/batch",
+                headers=headers,
+                json={
+                    "use_cache": True,
+                    "items": [
+                        {"request_id": "smoke-cached", "title": cached_title, "artist": cached_artist},
+                        {"request_id": "smoke-known", "known_book_id": c_json["book_id"]},
+                        {
+                            "request_id": "smoke-miss",
+                            "title": "绝对不存在测试曲目xq9z7",
+                            "artist": "绝对不存在测试歌手xq9z7",
+                        },
+                    ],
+                },
+            )
+            assert batch.status_code == 200, f"batch failed: {batch.status_code} {batch.text}"
+            b_json = batch.json()
+            assert b_json["total"] == 3 and b_json["processed"] == 3, b_json
+            assert b_json["aligned"] == 2 and b_json["not_found"] == 1 and b_json["error"] == 0, b_json
+            assert b_json["aborted"] is False, b_json
+            print("OK batch total=3 aligned=2 not_found=1 aborted=False")
+
         stopped = client.post("/v1/runtime/stop", headers=headers)
         assert stopped.status_code == 200, f"runtime stop failed: {stopped.status_code} {stopped.text}"
         s_json = stopped.json()
         assert s_json["runtime_active"] is False, s_json
         print(f"OK runtime_stop runtime_active={s_json['runtime_active']}")
+    elif full_mode == "1":
+        batch = client.post(
+            "/v1/align/batch",
+            headers=headers,
+            json={
+                "use_cache": True,
+                "items": [
+                    {"request_id": "smoke-cached", "title": cached_title, "artist": cached_artist},
+                    {"request_id": "smoke-known", "known_book_id": c_json["book_id"]},
+                ],
+            },
+        )
+        assert batch.status_code == 200, f"batch failed: {batch.status_code} {batch.text}"
+        b_json = batch.json()
+        assert b_json["total"] == 2 and b_json["processed"] == 2, b_json
+        assert b_json["aligned"] == 2 and b_json["error"] == 0 and b_json["aborted"] is False, b_json
+        after_batch = client.get("/v1/health", headers=headers).json()
+        assert after_batch["runtime_active"] is False, after_batch
+        print(f"OK batch total=2 aligned=2 aborted=False runtime_active={after_batch['runtime_active']}")
 PY

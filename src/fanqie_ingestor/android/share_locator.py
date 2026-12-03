@@ -369,4 +369,5 @@ class ShareLinkAndroidLocator:
                 adb.clear_app_cache(self.config.package_name)
         restart_every = self.config.app_restart_every
         if restart_every > 0 and self._locate_count % restart_every == 0:
-            reset_app_process(adb, self.config.package_name, self._sleep)
+            wait = min(1.5, self.config.app_start_seconds)
+            reset_app_process(adb, self.config.package_name, self._sleep, cooldown_seconds=wait)
