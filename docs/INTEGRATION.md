@@ -43,7 +43,7 @@
 ```json
 {
   "status": "ok",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "locator_mode": "local_android",
   "extract_mode": "share_link",
   "verify_public_page": true,

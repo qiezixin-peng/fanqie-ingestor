@@ -13,7 +13,12 @@ from fanqie_ingestor.android.share_locator import (
     ShareLinkAndroidLocator,
     resolve_share_url_to_book_id,
 )
-from fanqie_ingestor.android.share_recovery import is_app_error_dialog, is_foreign_window
+from fanqie_ingestor.android.share_recovery import (
+    dismiss_foreign_overlay,
+    ensure_app_running,
+    is_app_error_dialog,
+    is_foreign_window,
+)
 from fanqie_ingestor.android.ui_xml import (
     detect_search_ui_error,
     extract_share_hint,
@@ -1065,6 +1070,139 @@ def test_periodic_restart_applies_cooldown() -> None:
         assert len(res) == 1 and res[0].book_id == "7709337678893812761"
     stop_idx = adb.events.index("force_stop:com.xs.fm.lite")
     assert adb.events[stop_idx + 1] == "sleep:1.50"
+
+
+def test_dismiss_add_item_activity_via_dumpsys_when_uiautomator_empty() -> None:
+    add_item_dumpsys = "\n".join(
+        [
+            "  View Hierarchy:",
+            "    DecorView@fede13d[AddItemActivity]{1 V.E...... ........ 0,0-1080,2400}",
+            "      LinearLayout{2 V.E...... ........ 0,0-1080,2400}",
+            "        FrameLayout{3 V.E...... ........ 0,0-1080,2400 #1020002 android:id/content}",
+            "          AddItemDragLayer{4 V.E...... ........ 0,0-1080,2400 #7f0a006d app:id/drag}",
+            "            AddItemWidgetsBottomSheet{5 V.E...... ........ 0,0-1080,2400}",
+            "              LinearLayout{6 V.E...... ........ 0,1082-1080,2400 "
+            "#7f0a006c app:id/add_item_bottom_sheet_content}",
+            "                LinearLayout{7 V.E...... ........ 42,1087-1038,1255 "
+            "#7f0a0068 app:id/actions_container}",
+            "                  android.widget.Button{8 VFED..C.. ........ 330,21-561,147}",
+            "                  android.widget.Button{9 VFED..C.. ........ 582,21-996,147}",
+            "  Looper (main, tid 2)",
+        ]
+    )
+
+    class _AddItemDumpsysAdb(_FakeShareAdb):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.overlay = True
+
+        def focused_window(self) -> str:
+            if self.overlay:
+                return (
+                    "mCurrentFocus=Window{b10 u0 com.google.android.apps.nexuslauncher/"
+                    "com.android.launcher3.dragndrop.AddItemActivity}"
+                )
+            return "mCurrentFocus=Window{e3 u0 com.xs.fm.lite/.MainFragmentActivity}"
+
+        def dump_ui_xml(
+            self, *, remote_path: str = "/sdcard/fq_ingestor_ui.xml", retries: int = 2
+        ) -> str:
+            raise AdbError(
+                "uiautomator dump 失败: ERROR: null root node returned by "
+                "UiTestAutomationBridge."
+            )
+
+        def dumpsys_activity(self, _component: str | None = None) -> str:
+            return add_item_dumpsys
+
+        def tap(self, x: int, y: int) -> None:
+            super().tap(x, y)
+            if (x, y) == (487, 2253):
+                self.overlay = False
+
+    adb = _AddItemDumpsysAdb()
+    cleared = dismiss_foreign_overlay(
+        adb, "com.xs.fm.lite", (1080, 2400), lambda _s: None  # type: ignore[arg-type]
+    )
+    assert cleared is True
+    assert adb.overlay is False
+    assert (487, 2253) in adb.taps
+    assert (831, 2253) not in adb.taps
+
+
+def test_wait_for_song_target_recovers_after_slow_null_root_exceeds_deadline() -> None:
+    search_ok = _xml_doc(
+        ("底线", "", "", "android.widget.TextView", "[100,260][300,300]"),
+        ("桃之幺幺 · 热度8.2万", "", "", "android.widget.TextView", "[100,310][420,340]"),
+    )
+    player_ui = _xml_doc(("分享", "", "", "android.widget.TextView", "[250,920][330,990]"))
+    sheet_copy = _xml_doc(("复制链接", "", "", "android.widget.TextView", "[551,1000][647,1035]"))
+    pasted = _xml_doc(
+        (
+            "https://m.novelfm.com/s/XUjcCinULcY/",
+            "",
+            "com.xs.fm.lite:id/fp3",
+            "android.widget.EditText",
+            "[152,88][564,160]",
+        ),
+    )
+    now = [0.0]
+
+    class _SlowNullRootAdb(_FakeShareAdb):
+        def __init__(self) -> None:
+            super().__init__([_xml_doc(), search_ok, player_ui, sheet_copy, pasted])
+            self.dump_calls = 0
+
+        def dump_ui_xml(
+            self, *, remote_path: str = "/sdcard/fq_ingestor_ui.xml", retries: int = 2
+        ) -> str:
+            self.dump_calls += 1
+            if self.dump_calls == 1:
+                now[0] += 12.5
+                raise AdbError(
+                    "uiautomator dump 失败: ERROR: null root node returned by "
+                    "UiTestAutomationBridge."
+                )
+            return super().dump_ui_xml(remote_path=remote_path, retries=retries)
+
+    adb = _SlowNullRootAdb()
+    locator = ShareLinkAndroidLocator(
+        _share_config(search_results_seconds=10.0),
+        adb=adb,  # type: ignore[arg-type]
+        resolve_url=lambda _u: "7709337678893812761",
+        sleep=lambda secs: now.__setitem__(0, now[0] + secs),
+        clock=lambda: now[0],
+    )
+    res = locator.locate(SongQuery(title="底线", artist="桃之幺幺"))
+    assert len(res) == 1 and res[0].book_id == "7709337678893812761"
+    assert adb.dump_calls >= 3
+
+
+def test_wait_for_app_ready_exits_early_on_add_item_activity() -> None:
+    now = [0.0]
+
+    class _BootAddItemAdb(_FakeShareAdb):
+        def start_app(self, _pkg: str, _act: str) -> bool:
+            return True
+
+        def focused_window(self) -> str:
+            return (
+                "mCurrentFocus=Window{b10 u0 com.google.android.apps.nexuslauncher/"
+                "com.android.launcher3.dragndrop.AddItemActivity}"
+            )
+
+    adb = _BootAddItemAdb([])
+    launched = ensure_app_running(
+        adb,  # type: ignore[arg-type]
+        "com.xs.fm.lite",
+        "com.dragon.read.pages.splash.SplashActivity",
+        app_start_seconds=4.0,
+        clock=lambda: now[0],
+        sleep=lambda secs: now.__setitem__(0, now[0] + secs),
+    )
+    assert launched is True
+    assert now[0] <= 6.0
+    assert now[0] == 5.5
 
 
 

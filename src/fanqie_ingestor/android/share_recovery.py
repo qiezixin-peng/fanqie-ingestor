@@ -15,7 +15,10 @@ from .ui_xml import (
     parse_ui_nodes,
 )
 
-_DISMISS_LABELS = ("Cancel", "Close app", "取消", "关闭应用", "暂不", "以后再说", "跳过", "关闭")
+_DISMISS_LABELS = (
+    "Cancel", "Close app", "No thanks", "Not now",
+    "取消", "关闭应用", "暂不", "以后再说", "不再提示", "跳过", "关闭",
+)
 _APP_ERROR_WINDOW_MARKERS = ("Application Not Responding", "Application Error")
 _COMPONENT_PKG_RE = re.compile(r"([A-Za-z0-9_]+\.[A-Za-z0-9_.]+)/[A-Za-z0-9_.$]+")
 
@@ -42,6 +45,11 @@ def is_foreign_window(focused: str, package_name: str) -> bool:
             return any(pkg != package_name for pkg in pkgs)
     all_pkgs = _COMPONENT_PKG_RE.findall(focused)
     return bool(all_pkgs) and any(pkg != package_name for pkg in all_pkgs)
+
+
+def has_foreign_overlay(adb: AdbClient, package_name: str) -> bool:
+    """Return True when the current focused window belongs to another package."""
+    return is_foreign_window(_safe_focused_window(adb), package_name)
 
 
 def _safe_focused_window(adb: AdbClient) -> str:
@@ -79,6 +87,35 @@ def _dismiss_app_error(
         sleep(0.4)
 
 
+def _find_add_item_cancel_target(
+    adb: AdbClient, display_size: tuple[int, int]
+) -> tuple[int, int]:
+    dumpsys_fn = getattr(adb, "dumpsys_activity", None)
+    if callable(dumpsys_fn):
+        with contextlib.suppress(AdbError):
+            raw = dumpsys_fn("top")
+            if isinstance(raw, str):
+                d_nodes = parse_dumpsys_view_hierarchy(raw)
+                container = find_node_by_id_suffix(
+                    d_nodes, ":id/actions_container", display_size=display_size
+                )
+                if container is not None:
+                    buttons = [
+                        n
+                        for n in d_nodes
+                        if n.clickable
+                        and "Button" in n.class_name
+                        and container.left <= n.left
+                        and n.right <= container.right
+                        and container.top <= n.top
+                        and n.bottom <= container.bottom
+                    ]
+                    if buttons:
+                        cancel_btn = min(buttons, key=lambda n: n.left)
+                        return cancel_btn.cx, cancel_btn.cy
+    return display_size[0] // 2, round(display_size[1] * 0.25)
+
+
 def dismiss_foreign_overlay(
     adb: AdbClient,
     package_name: str,
@@ -111,6 +148,18 @@ def dismiss_foreign_overlay(
             current = _safe_focused_window(adb)
             if not is_foreign_window(current, package_name):
                 return True
+        if "AddItemActivity" in current:
+            tx, ty = _find_add_item_cancel_target(adb, display_size)
+            with contextlib.suppress(AdbError):
+                adb.tap(tx, ty)
+            sleep(0.5)
+            current = _safe_focused_window(adb)
+            if not is_foreign_window(current, package_name):
+                return True
+    if "AddItemActivity" in current:
+        with contextlib.suppress(AdbError):
+            adb.press(3)
+        sleep(0.4)
     return True
 
 
@@ -199,12 +248,42 @@ def wait_for_app_ready(
     step = max(0.2, poll_interval)
     while True:
         focused = _safe_focused_window(adb)
-        if _has_ready_app_window(focused, package_name) or is_app_error_dialog(focused):
+        if (
+            _has_ready_app_window(focused, package_name)
+            or is_app_error_dialog(focused)
+            or "AddItemActivity" in focused
+        ):
             return
         remaining = deadline - clock()
         if remaining <= 0:
             return
         sleep(min(step, remaining))
+
+
+def ensure_app_running(
+    adb: AdbClient,
+    package_name: str,
+    activity_name: str,
+    *,
+    app_start_seconds: float,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> bool:
+    """Start target app if not running, wait for non-splash window, and settle on cold launch."""
+    launched = adb.start_app(package_name, activity_name)
+    if launched and app_start_seconds > 0:
+        ready_timeout = 60.0 if app_start_seconds >= 1.0 else app_start_seconds
+        wait_for_app_ready(
+            adb,
+            package_name,
+            clock=clock,
+            sleep=sleep,
+            initial_delay=app_start_seconds,
+            timeout_seconds=ready_timeout,
+        )
+        if app_start_seconds >= 1.0:
+            sleep(1.5)
+    return launched
 
 
 def read_clipboard_via_search_box(

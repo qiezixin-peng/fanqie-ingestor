@@ -14,12 +14,13 @@ from ..models import Candidate, IngestorError, SongQuery
 from .adb import AdbClient, AdbError
 from .share_recovery import (
     dismiss_foreign_overlay,
+    ensure_app_running,
+    has_foreign_overlay,
     is_foreign_window,
     read_clipboard_via_search_box,
     read_player_nodes,
     recover_ui_state,
     reset_app_process,
-    wait_for_app_ready,
 )
 from .ui_helpers import search_cue, search_deeplink_uri
 from .ui_xml import (
@@ -167,19 +168,14 @@ class ShareLinkAndroidLocator:
         )
 
     def _ensure_app_running(self, adb: AdbClient) -> None:
-        launched = adb.start_app(self.config.package_name, self.config.activity_name)
-        if launched and self.config.app_start_seconds > 0:
-            ready_timeout = (
-                60.0 if self.config.app_start_seconds >= 1.0 else self.config.app_start_seconds
-            )
-            wait_for_app_ready(
-                adb,
-                self.config.package_name,
-                clock=self._clock,
-                sleep=self._sleep,
-                initial_delay=self.config.app_start_seconds,
-                timeout_seconds=ready_timeout,
-            )
+        ensure_app_running(
+            adb,
+            self.config.package_name,
+            self.config.activity_name,
+            app_start_seconds=self.config.app_start_seconds,
+            clock=self._clock,
+            sleep=self._sleep,
+        )
 
     def _ensure_device(self) -> tuple[AdbClient, tuple[int, int]]:
         if self._adb is None:
@@ -278,18 +274,26 @@ class ShareLinkAndroidLocator:
             self._sleep(min(1.2, timeout_seconds))
         step = max(0.6, self.config.poll_interval_seconds)
         net_error_count = 0
+        null_root_retries = 0
         while True:
             try:
                 nodes = parse_ui_nodes(adb.dump_ui_xml())
             except AdbError as exc:
-                remaining = deadline - self._clock()
-                if "null root node" in str(exc).lower() and remaining > 0:
-                    self._sleep(min(step, remaining))
-                    continue
+                if "null root node" in str(exc).lower():
+                    if has_foreign_overlay(adb, self.config.package_name):
+                        return None
+                    remaining = deadline - self._clock()
+                    if remaining > 0 or null_root_retries < 2:
+                        null_root_retries += 1
+                        self._sleep(min(step, remaining) if remaining > 0 else 1.5)
+                        deadline = max(deadline, self._clock() + min(4.0, timeout_seconds))
+                        continue
                 raise
             match = find_song_node(nodes, title, artist, display_size=display_size)
             if match is not None:
                 return match
+            if has_foreign_overlay(adb, self.config.package_name):
+                return None
             ui_err = detect_search_ui_error(nodes, display_size=display_size)
             if ui_err is not None:
                 code, message, retryable = ui_err
