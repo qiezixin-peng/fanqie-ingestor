@@ -65,6 +65,15 @@ class VerifiedTrack:
 
 
 @dataclass(frozen=True, slots=True)
+class VerifiedTrackEvidence:
+    """Public track verification result with raw HTML digest and cache origin."""
+
+    track: VerifiedTrack
+    response_sha256: str
+    from_cache: bool
+
+
+@dataclass(frozen=True, slots=True)
 class MatchAssessment:
     confidence: float
     title_score: float
@@ -131,6 +140,8 @@ class AlignResult:
     reasons: tuple[str, ...] = ()
     error_code: str | None = None
     candidates: tuple[EvaluatedCandidate, ...] = ()
+    retryable: bool = False
+    miss_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -152,5 +163,7 @@ class AlignResult:
             "reason": self.reason,
             "reasons": list(self.reasons),
             "error_code": self.error_code,
+            "retryable": self.retryable,
+            "miss_reason": self.miss_reason,
             "candidates": [item.to_dict() for item in self.candidates],
         }

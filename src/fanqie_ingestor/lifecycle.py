@@ -35,7 +35,8 @@ class OnDemandRuntimeManager:
         stop_cmd: str | None = None,
         idle_stop_seconds: float = 0.0,
         stop_on_close: bool = False,
-        command_timeout_seconds: float = 120.0,
+        command_timeout_seconds: float = 180.0,
+        android_lock: threading.Lock | None = None,
         on_before_stop: Callable[[], object] | None = None,
         runner: Callable[[list[str], float], None] | None = None,
     ) -> None:
@@ -44,6 +45,7 @@ class OnDemandRuntimeManager:
         self.idle_stop_seconds = max(0.0, idle_stop_seconds)
         self.stop_on_close = stop_on_close
         self.command_timeout_seconds = max(1.0, command_timeout_seconds)
+        self._android_lock = android_lock
         self._on_before_stop = on_before_stop
         self._runner = runner or _default_run
         self._lock = threading.RLock()
@@ -114,6 +116,15 @@ class OnDemandRuntimeManager:
                 self.stop_now(raise_on_error=False)
 
     def _on_idle_timeout(self) -> None:
+        if self._android_lock is not None:
+            if not self._android_lock.acquire(blocking=False):
+                return
+            try:
+                with contextlib.suppress(Exception):
+                    self.stop_now(raise_on_error=False)
+            finally:
+                self._android_lock.release()
+            return
         with contextlib.suppress(Exception):
             self.stop_now(raise_on_error=False)
 

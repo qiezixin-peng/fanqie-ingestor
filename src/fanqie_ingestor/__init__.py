@@ -10,9 +10,10 @@ from .models import (
     IngestorError,
     SongQuery,
     VerifiedTrack,
+    VerifiedTrackEvidence,
 )
 
-__version__ = "0.3.5"
+__version__ = "0.4.0"
 
 __all__ = [
     "AlignResult",
@@ -25,5 +26,6 @@ __all__ = [
     "IngestorError",
     "SongQuery",
     "VerifiedTrack",
+    "VerifiedTrackEvidence",
     "__version__",
 ]

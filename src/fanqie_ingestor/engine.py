@@ -1,39 +1,61 @@
 from __future__ import annotations
 
 import contextlib
+import threading
 import time
 from collections.abc import Callable, Sequence
-from typing import Protocol
+from typing import Any, Protocol
 
 from .android.http_locator import RemoteHttpLocator
 from .android.runner import AndroidLocator
 from .android.share_locator import ShareLinkAndroidLocator
+from .catalog import CatalogCoordinator
 from .config import IngestorConfig
 from .evaluation import (
     build_aligned_result,
+    classify_miss_reason,
     error_result,
-    evaluate_candidates,
     merge_evaluated,
     needs_review_result,
 )
+from .guard import AndroidCircuitBreaker, MissResultCache
 from .lifecycle import OnDemandRuntimeManager
-from .links import extract_book_id, is_valid_id
-from .matching import MIN_CANDIDATE_CONFIDENCE, is_unambiguous_match
+from .matching import is_unambiguous_match
 from .models import (
     AlignResult,
     AlignStatus,
     Candidate,
     EvaluatedCandidate,
     IngestorError,
+    MatchAssessment,
     SongQuery,
+    VerifiedTrackEvidence,
 )
 from .store import IngestStore
+from .store_schema import utc_now_iso
 from .verifier import PublicPageVerifier
 
 
 class CandidateLocator(Protocol):
     def locate(self, query: SongQuery) -> list[Candidate]: ...
     def close(self) -> None: ...
+
+
+def _build_locator(config: IngestorConfig) -> CandidateLocator | None:
+    if config.locator_mode == "catalog_only":
+        return None
+    if config.locator_mode == "remote_http":
+        if not config.remote_url:
+            raise ValueError("locator_mode=remote_http 时必须配置 FANQIE_INGEST_REMOTE_URL")
+        return RemoteHttpLocator(
+            config.remote_url,
+            config.remote_token,
+            timeout_seconds=config.remote_timeout_seconds,
+            trust_env=config.http_trust_env,
+        )
+    if config.android.extract_mode == "share_link":
+        return ShareLinkAndroidLocator(config.android, http_trust_env=config.http_trust_env)
+    return AndroidLocator(config.android)
 
 
 class FanqieIngestor:
@@ -71,34 +93,37 @@ class FanqieIngestor:
                     tracks, source_kind="recommend", priority=1
                 ),
             )
-        if locator is not None:
-            self.locator: CandidateLocator | None = locator
-        elif config.locator_mode == "catalog_only":
-            self.locator = None
-        elif config.locator_mode == "remote_http":
-            if not config.remote_url:
-                raise ValueError("locator_mode=remote_http 时必须配置 FANQIE_INGEST_REMOTE_URL")
-            self.locator = RemoteHttpLocator(
-                config.remote_url,
-                config.remote_token,
-                timeout_seconds=config.remote_timeout_seconds,
-                trust_env=config.http_trust_env,
-            )
-        elif config.android.extract_mode == "share_link":
-            self.locator = ShareLinkAndroidLocator(
-                config.android, http_trust_env=config.http_trust_env
-            )
-        else:
-            self.locator = AndroidLocator(config.android)
+        self.locator: CandidateLocator | None = (
+            locator if locator is not None else _build_locator(config)
+        )
+        self.android_lock = threading.Lock()
+        self.circuit = AndroidCircuitBreaker(
+            max_consecutive_errors=config.max_consecutive_errors,
+            cooldown_seconds=config.circuit_cooldown_seconds,
+            clock=clock,
+        )
+        self.miss_cache = MissResultCache(
+            ttl_seconds=config.miss_cache_ttl_seconds, clock=clock
+        )
+        self._catalog = CatalogCoordinator(
+            store=self.store,
+            verifier=self.verifier,
+            miss_cache=self.miss_cache,
+            verify_public_page=config.verify_public_page,
+            author_sync_ttl_seconds=config.author_sync_ttl_seconds,
+            clock=clock,
+        )
         self.runtime = runtime or OnDemandRuntimeManager(
             start_cmd=config.start_cmd,
             stop_cmd=config.stop_cmd,
             idle_stop_seconds=config.idle_stop_seconds,
             stop_on_close=config.stop_on_close,
+            command_timeout_seconds=config.runtime_cmd_timeout_seconds,
+            android_lock=self.android_lock,
             on_before_stop=self._close_locator,
         )
-        self._author_synced_at: dict[str, float] = {}
         self._last_locate_at: float | None = None
+        self._last_locate_utc: str | None = None
 
     @classmethod
     def from_env(cls, config: IngestorConfig | None = None) -> FanqieIngestor:
@@ -123,33 +148,68 @@ class FanqieIngestor:
     def __exit__(self, *_args: object) -> None:
         self.close()
 
+    def verify_track(self, book_id: str, *, fresh: bool = False) -> VerifiedTrackEvidence:
+        return self.verifier.fetch_track_with_evidence(book_id, fresh=fresh)
+
+    def health_diagnostics(self) -> dict[str, Any]:
+        return {
+            "busy": self.android_lock.locked(),
+            **self.circuit.snapshot(),
+            "last_locate_at": self._last_locate_utc,
+            "miss_cache_size": self.miss_cache.size(),
+        }
+
+    def reset_circuit(self) -> dict[str, Any]:
+        return self.circuit.reset()
+
+    def start_runtime(self, *, timeout_seconds: float | None = None) -> None:
+        if not self._acquire_android_lock(timeout_seconds):
+            raise IngestorError(
+                "Android 定位器正忙，请稍后重试", error_code="ingestor_busy", retryable=True
+            )
+        try:
+            self.runtime.ensure_started()
+            self.runtime.mark_activity()
+        finally:
+            self.android_lock.release()
+
+    def stop_runtime(self, *, timeout_seconds: float | None = None) -> None:
+        if not self._acquire_android_lock(timeout_seconds):
+            raise IngestorError(
+                "Android 定位器正忙，请稍后重试", error_code="ingestor_busy", retryable=True
+            )
+        try:
+            self.runtime.stop_now(raise_on_error=True)
+        finally:
+            self.android_lock.release()
+
     def align_batch(
         self,
         queries: Sequence[SongQuery],
         *,
         use_cache: bool = True,
+        allow_android: bool = True,
         on_progress: Callable[[int, int, AlignResult], object] | None = None,
     ) -> list[AlignResult]:
         total = len(queries)
         results: list[AlignResult] = []
         for idx, query in enumerate(queries, 1):
-            result = self.align_one(query, use_cache=use_cache)
+            result = self.align_one(query, use_cache=use_cache, allow_android=allow_android)
             results.append(result)
             if on_progress is not None:
                 on_progress(idx, total, result)
         return results
 
-    def align_one(self, query: SongQuery, *, use_cache: bool = True) -> AlignResult:
-        known_result = self._try_known_identifier(query)
+    def align_one(
+        self, query: SongQuery, *, use_cache: bool = True, allow_android: bool = True
+    ) -> AlignResult:
+        known_result = self._catalog.try_known_identifier(query)
         if known_result is not None:
             return known_result
         if not query.title.strip() or not query.artist.strip():
             return AlignResult(
-                request_id=query.request_id,
-                query_title=query.title,
-                query_artist=query.artist,
-                status=AlignStatus.ERROR,
-                error_code="invalid_query",
+                request_id=query.request_id, query_title=query.title, query_artist=query.artist,
+                status=AlignStatus.ERROR, error_code="invalid_query",
                 reason="未提供已知番茄 ID/链接时，歌名和歌手不能为空",
             )
         if use_cache:
@@ -159,29 +219,135 @@ class FanqieIngestor:
 
         catalog_cands: tuple[EvaluatedCandidate, ...] = ()
         catalog_err: IngestorError | None = None
-        if use_cache or self.locator is None:
-            catalog_cands, catalog_err = self._search_catalog_tier(query)
+        catalog_assessments: list[MatchAssessment] = []
+        if use_cache or self.locator is None or not allow_android:
+            catalog_cands, catalog_err = self._catalog.search_catalog_tier(
+                query, assessments_out=catalog_assessments
+            )
             if is_unambiguous_match(catalog_cands):
                 result = build_aligned_result(
                     query, catalog_cands[0], catalog_cands,
                     match_source="public_catalog", reason="公开曲库与身份核验命中",
                 )
-                self._persist_aligned(query, result)
+                self._catalog.persist_aligned(query, result)
                 return result
 
-        if self.locator is None:
-            if catalog_cands:
-                return needs_review_result(query, catalog_cands, "公开曲库候选需人工复核")
-            if catalog_err is not None:
-                return error_result(query, catalog_err)
-            return AlignResult(
-                request_id=query.request_id,
-                query_title=query.title,
-                query_artist=query.artist,
-                status=AlignStatus.NOT_FOUND,
-                reason="仅曲库模式未命中且未启用定位器",
+        if not allow_android or self.locator is None:
+            return self._offline_miss_result(
+                query, allow_android, catalog_cands, catalog_err, catalog_assessments
             )
 
+        if use_cache:
+            missed = self.miss_cache.get(query)
+            if missed is not None:
+                return missed
+        is_open, open_reason = self.circuit.check_open()
+        if is_open:
+            return self._circuit_open_result(query, open_reason)
+        if not self._acquire_android_lock():
+            return AlignResult(
+                request_id=query.request_id, query_title=query.title, query_artist=query.artist,
+                status=AlignStatus.ERROR, error_code="ingestor_busy", retryable=True,
+                reason="Android 定位器正忙，请稍后重试",
+            )
+        try:
+            located, early_result = self._locate_locked(query, use_cache=use_cache)
+        finally:
+            self.android_lock.release()
+        if early_result is not None:
+            return early_result
+
+        self._catalog.record_discovered_authors(located)
+        locator_assessments: list[MatchAssessment] = []
+        locator_cands, verify_err = self._catalog.evaluate(
+            located, query, self.config.locator_mode, assessments_out=locator_assessments
+        )
+        all_assessments = [*locator_assessments, *catalog_assessments]
+        merged = merge_evaluated(locator_cands, catalog_cands)
+        if not merged:
+            if verify_err is not None:
+                return error_result(query, verify_err)
+            miss_res = AlignResult(
+                request_id=query.request_id, query_title=query.title, query_artist=query.artist,
+                status=AlignStatus.NOT_FOUND, reason="未在公开曲库或 App 搜索中找到匹配曲目",
+                miss_reason=classify_miss_reason(all_assessments),
+            )
+            self.miss_cache.put(query, miss_res)
+            return miss_res
+        if is_unambiguous_match(merged):
+            top = merged[0]
+            result = build_aligned_result(
+                query, top, merged, match_source=top.source or self.config.locator_mode,
+                reason="App 定位并经公开页核验一致",
+            )
+            self._catalog.persist_aligned(query, result)
+            return result
+        review_res = needs_review_result(
+            query, merged, "存在候选结果但未满足自动确认条件（标题/歌手偏差或版本冲突）",
+            miss_reason=classify_miss_reason(all_assessments, merged),
+        )
+        self.miss_cache.put(query, review_res)
+        return review_res
+
+    def _offline_miss_result(
+        self, query: SongQuery, allow_android: bool,
+        catalog_cands: tuple[EvaluatedCandidate, ...],
+        catalog_err: IngestorError | None,
+        catalog_assessments: Sequence[MatchAssessment],
+    ) -> AlignResult:
+        if catalog_cands:
+            return needs_review_result(
+                query, catalog_cands, "公开曲库候选需人工复核",
+                miss_reason=classify_miss_reason(catalog_assessments, catalog_cands),
+            )
+        if catalog_err is not None:
+            return error_result(query, catalog_err)
+        miss = (
+            "android_disabled"
+            if not allow_android
+            else classify_miss_reason(catalog_assessments)
+        )
+        reason = (
+            "已禁用 Android 搜索且未命中公开曲库或缓存"
+            if not allow_android
+            else "仅曲库模式未命中且未启用定位器"
+        )
+        return AlignResult(
+            request_id=query.request_id, query_title=query.title, query_artist=query.artist,
+            status=AlignStatus.NOT_FOUND, reason=reason, miss_reason=miss,
+        )
+
+    def _acquire_android_lock(self, timeout_seconds: float | None = None) -> bool:
+        wait = (
+            self.config.align_lock_timeout_seconds
+            if timeout_seconds is None
+            else timeout_seconds
+        )
+        if wait <= 0:
+            return self.android_lock.acquire(blocking=False)
+        return self.android_lock.acquire(timeout=wait)
+
+    def _circuit_open_result(self, query: SongQuery, open_reason: str) -> AlignResult:
+        return AlignResult(
+            request_id=query.request_id, query_title=query.title, query_artist=query.artist,
+            status=AlignStatus.ERROR, error_code="circuit_open", retryable=False,
+            reason=open_reason or "Android 定位熔断已触发，请先处理风险并重置熔断器",
+        )
+
+    def _locate_locked(
+        self, query: SongQuery, *, use_cache: bool
+    ) -> tuple[list[Candidate], AlignResult | None]:
+        assert self.locator is not None
+        if use_cache:
+            cached = self.store.get_aligned(query)
+            if cached is not None:
+                return [], cached
+            missed = self.miss_cache.get(query)
+            if missed is not None:
+                return [], missed
+        is_open, open_reason = self.circuit.check_open()
+        if is_open:
+            return [], self._circuit_open_result(query, open_reason)
         locate_started = False
         try:
             self.runtime.ensure_started()
@@ -193,182 +359,20 @@ class FanqieIngestor:
                     self._sleep(wait)
             located = self.locator.locate(query)
         except IngestorError as exc:
-            return error_result(query, exc)
+            self.circuit.record_error(exc.error_code, str(exc))
+            return [], error_result(query, exc)
         except Exception as exc:
-            return AlignResult(
-                request_id=query.request_id,
-                query_title=query.title,
-                query_artist=query.artist,
-                status=AlignStatus.ERROR,
-                error_code="locator_unexpected_error",
-                reason=f"定位器执行异常: {exc}",
+            msg = f"定位器执行异常: {exc}"
+            self.circuit.record_error("locator_unexpected_error", msg)
+            return [], AlignResult(
+                request_id=query.request_id, query_title=query.title, query_artist=query.artist,
+                status=AlignStatus.ERROR, error_code="locator_unexpected_error",
+                retryable=True, reason=msg,
             )
         finally:
             if locate_started:
                 self._last_locate_at = self._clock()
+                self._last_locate_utc = utc_now_iso()
             self.runtime.mark_activity()
-
-        self._record_discovered_authors(located)
-        locator_cands, verify_err = self._evaluate(located, query, self.config.locator_mode)
-        merged = merge_evaluated(locator_cands, catalog_cands)
-        if not merged:
-            if verify_err is not None:
-                return error_result(query, verify_err)
-            return AlignResult(
-                request_id=query.request_id,
-                query_title=query.title,
-                query_artist=query.artist,
-                status=AlignStatus.NOT_FOUND,
-                reason="未在公开曲库或 App 搜索中找到匹配曲目",
-            )
-        if is_unambiguous_match(merged):
-            top = merged[0]
-            result = build_aligned_result(
-                query,
-                top,
-                merged,
-                match_source=top.source or self.config.locator_mode,
-                reason="App 定位并经公开页核验一致",
-            )
-            self._persist_aligned(query, result)
-            return result
-        return needs_review_result(
-            query, merged, "存在候选结果但未满足自动确认条件（标题/歌手偏差或版本冲突）"
-        )
-
-    def _try_known_identifier(self, query: SongQuery) -> AlignResult | None:
-        raw_id = (query.known_book_id or "").strip()
-        raw_url = (query.known_track_url or "").strip()
-        if not raw_id and not raw_url:
-            return None
-        try:
-            book_from_id = extract_book_id(raw_id) if raw_id else None
-            book_from_url = extract_book_id(raw_url) if raw_url else None
-        except ValueError as exc:
-            return AlignResult(
-                request_id=query.request_id,
-                query_title=query.title,
-                query_artist=query.artist,
-                status=AlignStatus.ERROR,
-                error_code="invalid_known_identifier",
-                reason=str(exc),
-            )
-        if book_from_id and book_from_url and book_from_id != book_from_url:
-            return AlignResult(
-                request_id=query.request_id,
-                query_title=query.title,
-                query_artist=query.artist,
-                status=AlignStatus.ERROR,
-                error_code="conflicting_known_ids",
-                reason="已知 book_id 与链接中的 book_id 不一致",
-            )
-        book_id = book_from_id or book_from_url
-        assert book_id is not None
-        seed = Candidate(
-            book_id=book_id, title=query.title.strip() or book_id, artist=query.artist.strip(),
-            album=query.album, version=query.version, source="known_id",
-        )
-        evaluated, verify_err = self._evaluate(
-            [seed], query, "known_id", min_confidence=0.0, max_items=1
-        )
-        if not evaluated:
-            assert verify_err is not None
-            return error_result(query, verify_err)
-        top = evaluated[0]
-        if not query.title.strip() or not query.artist.strip() or top.auto_confirmable:
-            res = build_aligned_result(
-                query, top, evaluated, match_source="known_id", reason="已知番茄标识核验通过"
-            )
-            if query.title.strip() and query.artist.strip():
-                self._persist_aligned(query, res)
-            return res
-        return needs_review_result(query, evaluated, "已知 ID 公开页校验未达到自动确认阈值")
-
-    def _search_catalog_tier(
-        self, query: SongQuery
-    ) -> tuple[tuple[EvaluatedCandidate, ...], IngestorError | None]:
-        candidates = self.store.search_public_tracks(query)
-        if not candidates:
-            author_ids = self.store.find_author_ids(query.artist, limit=3)
-            synced_any = False
-            for author_id in author_ids:
-                if not self._is_author_sync_due(author_id):
-                    continue
-                try:
-                    author_name, tracks, has_more = self.verifier.fetch_author_tracks(author_id)
-                except IngestorError:
-                    continue
-                self.store.upsert_author(
-                    author_id, artist_name=author_name or query.artist,
-                    has_more=has_more, mark_synced=True,
-                )
-                self.store.upsert_public_tracks(tracks, source_kind="author", priority=2)
-                self._mark_author_synced(author_id)
-                synced_any = True
-            if synced_any:
-                candidates = self.store.search_public_tracks(query)
-        if not candidates:
-            return (), None
-        return self._evaluate(candidates, query, "public_catalog")
-
-    def _evaluate(
-        self,
-        candidates: Sequence[Candidate],
-        query: SongQuery,
-        default_source: str,
-        *,
-        min_confidence: float = MIN_CANDIDATE_CONFIDENCE,
-        max_items: int = 5,
-    ) -> tuple[tuple[EvaluatedCandidate, ...], IngestorError | None]:
-        return evaluate_candidates(
-            query,
-            candidates,
-            verifier=self.verifier,
-            store=self.store,
-            verify_public_page=self.config.verify_public_page,
-            default_source=default_source,
-            min_confidence=min_confidence,
-            max_items=max_items,
-        )
-
-    def _record_discovered_authors(self, candidates: Sequence[Candidate]) -> None:
-        for cand in candidates:
-            raw_author = cand.author_id or cand.evidence.get("author_id")
-            if not isinstance(raw_author, str) or not is_valid_id(raw_author):
-                continue
-            author_id = raw_author.strip()
-            artist_hint = cand.artist.strip() or None
-            self.store.upsert_author(author_id, artist_name=artist_hint, note="android-auto")
-            if not self._is_author_sync_due(author_id):
-                continue
-            try:
-                author_name, tracks, has_more = self.verifier.fetch_author_tracks(author_id)
-            except IngestorError:
-                continue
-            self.store.upsert_author(
-                author_id,
-                artist_name=author_name or artist_hint,
-                note="android-auto",
-                has_more=has_more,
-                mark_synced=True,
-            )
-            self.store.upsert_public_tracks(tracks, source_kind="author", priority=2)
-            self._mark_author_synced(author_id)
-
-    def _is_author_sync_due(self, author_id: str) -> bool:
-        if self.config.author_sync_ttl_seconds <= 0:
-            return True
-        last = self._author_synced_at.get(author_id)
-        return last is None or (self._clock() - last) >= self.config.author_sync_ttl_seconds
-
-    def _mark_author_synced(self, author_id: str) -> None:
-        if len(self._author_synced_at) > 1000:
-            self._author_synced_at.clear()
-        self._author_synced_at[author_id] = self._clock()
-
-    def _persist_aligned(self, query: SongQuery, result: AlignResult) -> None:
-        self.store.save_aligned(query, result)
-        if result.author_id and is_valid_id(result.author_id):
-            self.store.upsert_author(
-                result.author_id, artist_name=result.matched_artist or query.artist
-            )
+        self.circuit.record_success()
+        return located, None

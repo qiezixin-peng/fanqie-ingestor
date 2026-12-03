@@ -95,10 +95,47 @@ with httpx.Client(base_url=base_url, timeout=180.0, trust_env=False) as client:
         bad_auth = client.get("/v1/health", headers={"X-Ingestor-Token": "invalid-smoke-token"})
         assert bad_auth.status_code == 403, f"expected 403 on bad token, got {bad_auth.status_code}"
 
+        for diag_key in (
+            "busy",
+            "circuit_open",
+            "circuit_reason",
+            "circuit_opened_at",
+            "consecutive_errors",
+            "last_error_code",
+            "last_locate_at",
+            "miss_cache_size",
+        ):
+            assert diag_key in h_json, f"missing health diagnostic {diag_key}: {h_json}"
+        assert h_json["busy"] is False and h_json["circuit_open"] is False, h_json
+
         stats_res = client.get("/v1/stats", headers=headers)
         assert stats_res.status_code == 200, f"stats failed: {stats_res.status_code} {stats_res.text}"
         stats_data = stats_res.json().get("stats", {})
         assert isinstance(stats_data.get("aligned_mappings"), int), stats_res.json()
+
+        track_res = client.get(f"/v1/tracks/{c_json['book_id']}", headers=headers)
+        assert track_res.status_code == 200, f"track verify failed: {track_res.status_code} {track_res.text}"
+        t_json = track_res.json()
+        assert t_json["status"] == "ok" and t_json["book_id"] == c_json["book_id"], t_json
+        assert len(t_json["response_sha256"]) == 64 and isinstance(t_json["from_cache"], bool), t_json
+        after_track = client.get("/v1/health", headers=headers).json()
+        assert after_track["runtime_active"] is False, after_track
+
+        disabled_res = client.post(
+            "/v1/align",
+            headers=headers,
+            json={
+                "request_id": "smoke-android-disabled",
+                "title": "绝对不存在测试曲目_android_disabled_xq9z7",
+                "artist": "绝对不存在测试歌手_android_disabled_xq9z7",
+                "allow_android": False,
+            },
+        )
+        assert disabled_res.status_code == 200, f"disabled align failed: {disabled_res.status_code}"
+        d_json = disabled_res.json()
+        assert d_json["status"] == "not_found" and d_json["miss_reason"] == "android_disabled", d_json
+        after_disabled = client.get("/v1/health", headers=headers).json()
+        assert after_disabled["runtime_active"] is False, after_disabled
 
         compat = client.post(
             "/v1/resolve",
@@ -117,6 +154,7 @@ with httpx.Client(base_url=base_url, timeout=180.0, trust_env=False) as client:
         assert after_compat["runtime_active"] is False, after_compat
         print(
             f"OK full_preflight bad_auth=403 stats_aligned={stats_data['aligned_mappings']} "
+            f"track_sha256={t_json['response_sha256'][:12]} android_disabled=ok "
             f"compat_book_id={cp_json['book_id']} runtime_active={after_compat['runtime_active']}"
         )
 

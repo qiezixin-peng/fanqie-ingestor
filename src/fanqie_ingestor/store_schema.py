@@ -176,4 +176,6 @@ def result_from_json(raw: str) -> AlignResult:
         reasons=tuple(str(r) for r in data.get("reasons", [])),
         error_code=data.get("error_code"),
         candidates=candidates,
+        retryable=bool(data.get("retryable", False)),
+        miss_reason=opt_str(data.get("miss_reason")),
     )

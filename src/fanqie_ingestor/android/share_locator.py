@@ -123,7 +123,7 @@ class ShareLinkAndroidLocator:
         self,
         config: AndroidConfig | None = None,
         *,
-        http_trust_env: bool = True,
+        http_trust_env: bool = False,
         adb: AdbClient | None = None,
         resolve_url: Callable[[str], str] | None = None,
         sleep: Callable[[float], None] = time.sleep,

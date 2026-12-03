@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 import secrets
-import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from . import __version__
 from .config import IngestorConfig
 from .engine import FanqieIngestor
+from .guard import is_source_allowed, parse_allow_sources
+from .links import is_valid_id, normalize_track_url
 from .models import AlignResult, AlignStatus, IngestorError, SongQuery
 
 
@@ -24,11 +26,13 @@ class AlignRequestItem(BaseModel):
     known_book_id: str | None = None
     known_track_url: str | None = None
     use_cache: bool = True
+    allow_android: bool = True
 
 
 class AlignBatchRequest(BaseModel):
     items: list[AlignRequestItem] = Field(min_length=1, max_length=50)
     use_cache: bool = True
+    allow_android: bool = True
 
 
 class _CompatSongInput(BaseModel):
@@ -56,6 +60,19 @@ def _to_song_query(item: AlignRequestItem) -> SongQuery:
     )
 
 
+def _busy_response(reason: str = "Android 定位器正忙，请稍后重试") -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        headers={"Retry-After": "5"},
+        content={
+            "status": "error",
+            "error_code": "ingestor_busy",
+            "retryable": True,
+            "reason": reason,
+        },
+    )
+
+
 def create_app(
     config: IngestorConfig | None = None,
     *,
@@ -65,10 +82,10 @@ def create_app(
     token = active_config.server_token.strip()
     if not token or token == "replace-with-a-random-local-token":
         raise ValueError("启动入库 HTTP 服务前必须配置有效的 FANQIE_INGEST_TOKEN")
+    allow_networks = parse_allow_sources(active_config.allow_sources)
 
     owns_ingestor = ingestor is None
     active_ingestor = ingestor or FanqieIngestor(active_config)
-    align_lock = threading.Lock()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -85,9 +102,13 @@ def create_app(
     )
 
     def require_token(
+        request: Request,
         x_ingestor_token: Annotated[str | None, Header()] = None,
         x_resolver_token: Annotated[str | None, Header()] = None,
     ) -> None:
+        client_host = request.client.host if request.client is not None else None
+        if not is_source_allowed(client_host, allow_networks):
+            raise HTTPException(status_code=403, detail="来源 IP 不在允许列表")
         supplied = (x_ingestor_token or x_resolver_token or "").strip()
         if not supplied or not secrets.compare_digest(supplied, token):
             raise HTTPException(status_code=403, detail="入库服务令牌无效")
@@ -104,6 +125,7 @@ def create_app(
             "runtime_active": active_ingestor.runtime.is_active,
             "idle_stop_seconds": active_config.idle_stop_seconds,
             "stop_on_close": active_config.stop_on_close,
+            **active_ingestor.health_diagnostics(),
             "stats": active_ingestor.store.stats(),
         }
 
@@ -111,24 +133,89 @@ def create_app(
     def stats() -> dict[str, Any]:
         return {"status": "ok", "stats": active_ingestor.store.stats()}
 
-    @app.post("/v1/runtime/stop", dependencies=[Depends(require_token)])
-    def stop_runtime() -> dict[str, Any]:
-        with align_lock:
-            try:
-                active_ingestor.runtime.stop_now(raise_on_error=True)
-            except IngestorError as exc:
-                raise HTTPException(status_code=500, detail=str(exc)) from exc
+    @app.get("/v1/tracks/{book_id}", dependencies=[Depends(require_token)], response_model=None)
+    def verify_track(book_id: str, fresh: bool = False) -> dict[str, Any] | Response:
+        clean_id = book_id.strip()
+        if not is_valid_id(clean_id):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "status": "error",
+                    "error_code": "invalid_book_id",
+                    "retryable": False,
+                    "reason": "book_id 必须是 10-30 位纯数字",
+                },
+            )
+        try:
+            evidence = active_ingestor.verify_track(clean_id, fresh=fresh)
+        except IngestorError as exc:
+            status_code = 504 if exc.error_code == "public_page_timeout" else 502
+            return JSONResponse(
+                status_code=status_code,
+                content={
+                    "status": "error",
+                    "error_code": exc.error_code,
+                    "retryable": exc.retryable,
+                    "reason": str(exc),
+                },
+            )
+        track = evidence.track
+        return {
+            "status": "ok",
+            "book_id": track.book_id,
+            "track_url": normalize_track_url(track.book_id),
+            "title": track.title,
+            "artist": track.artist,
+            "album": track.album,
+            "version": track.version,
+            "genre": track.genre,
+            "author_id": track.author_id,
+            "response_sha256": evidence.response_sha256,
+            "from_cache": evidence.from_cache,
+        }
+
+    @app.post("/v1/runtime/start", dependencies=[Depends(require_token)], response_model=None)
+    def start_runtime() -> dict[str, Any] | Response:
+        try:
+            active_ingestor.start_runtime()
+        except IngestorError as exc:
+            if exc.error_code == "ingestor_busy":
+                return _busy_response(str(exc))
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
         return {
             "status": "ok",
             "on_demand_configured": active_ingestor.runtime.configured,
             "runtime_active": active_ingestor.runtime.is_active,
         }
 
-    @app.post("/v1/align", dependencies=[Depends(require_token)])
-    def align_one(payload: AlignRequestItem) -> dict[str, Any]:
+    @app.post("/v1/runtime/stop", dependencies=[Depends(require_token)], response_model=None)
+    def stop_runtime() -> dict[str, Any] | Response:
+        try:
+            active_ingestor.stop_runtime()
+        except IngestorError as exc:
+            if exc.error_code == "ingestor_busy":
+                return _busy_response(str(exc))
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        return {
+            "status": "ok",
+            "on_demand_configured": active_ingestor.runtime.configured,
+            "runtime_active": active_ingestor.runtime.is_active,
+        }
+
+    @app.post("/v1/circuit/reset", dependencies=[Depends(require_token)])
+    def reset_circuit() -> dict[str, Any]:
+        return {"status": "ok", **active_ingestor.reset_circuit()}
+
+    @app.post("/v1/align", dependencies=[Depends(require_token)], response_model=None)
+    def align_one(payload: AlignRequestItem) -> dict[str, Any] | Response:
         query = _to_song_query(payload)
-        with align_lock:
-            result = active_ingestor.align_one(query, use_cache=payload.use_cache)
+        result = active_ingestor.align_one(
+            query,
+            use_cache=payload.use_cache,
+            allow_android=payload.allow_android,
+        )
+        if result.error_code == "ingestor_busy":
+            return _busy_response(result.reason)
         return result.to_dict()
 
     @app.post("/v1/align/batch", dependencies=[Depends(require_token)])
@@ -138,27 +225,30 @@ def create_app(
         consecutive_errors = 0
         aborted = False
         abort_reason: str | None = None
-        with align_lock:
-            for item in payload.items:
-                result = active_ingestor.align_one(
-                    _to_song_query(item), use_cache=payload.use_cache
-                )
-                results.append(result)
-                if result.status is AlignStatus.ERROR:
-                    consecutive_errors += 1
-                    if result.error_code == "search_verification_required":
-                        aborted = True
-                        abort_reason = f"触发人机验证立即熔断 ({result.reason})"
-                        break
-                    if threshold > 0 and consecutive_errors >= threshold:
-                        detail = result.error_code or result.reason
-                        aborted = True
-                        abort_reason = (
-                            f"连续 {consecutive_errors} 次入库异常触发熔断 (last={detail})"
-                        )
-                        break
-                else:
-                    consecutive_errors = 0
+        for item in payload.items:
+            result = active_ingestor.align_one(
+                _to_song_query(item),
+                use_cache=payload.use_cache and item.use_cache,
+                allow_android=payload.allow_android and item.allow_android,
+            )
+            results.append(result)
+            if result.status is AlignStatus.ERROR:
+                if result.error_code == "search_verification_required":
+                    aborted = True
+                    abort_reason = f"触发人机验证立即熔断 ({result.reason})"
+                    break
+                if result.error_code in {"ingestor_busy", "circuit_open"}:
+                    continue
+                consecutive_errors += 1
+                if threshold > 0 and consecutive_errors >= threshold:
+                    detail = result.error_code or result.reason
+                    aborted = True
+                    abort_reason = (
+                        f"连续 {consecutive_errors} 次入库异常触发熔断 (last={detail})"
+                    )
+                    break
+            else:
+                consecutive_errors = 0
         return {
             "total": len(payload.items),
             "processed": len(results),
@@ -171,8 +261,8 @@ def create_app(
             "results": [r.to_dict() for r in results],
         }
 
-    @app.post("/v1/resolve", dependencies=[Depends(require_token)])
-    def compat_resolve(payload: _CompatResolveRequest) -> dict[str, Any]:
+    @app.post("/v1/resolve", dependencies=[Depends(require_token)], response_model=None)
+    def compat_resolve(payload: _CompatResolveRequest) -> dict[str, Any] | Response:
         if payload.protocol_version != 1:
             raise HTTPException(status_code=400, detail="不支持的协议版本")
         query = SongQuery(
@@ -182,8 +272,9 @@ def create_app(
             album=payload.song.album,
             version=payload.song.version,
         )
-        with align_lock:
-            result = active_ingestor.align_one(query)
+        result = active_ingestor.align_one(query)
+        if result.error_code == "ingestor_busy":
+            return _busy_response(result.reason)
         return {
             "protocol_version": 1,
             "status": result.status.value,

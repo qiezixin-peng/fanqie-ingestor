@@ -1,0 +1,19 @@
+[Unit]
+Description=Fanqie Music Standalone Ingestion Microservice (fanqie-ingestor)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/tyrion/agents/zixin/fanqie-ingestor
+EnvironmentFile=/home/tyrion/agents/zixin/fanqie-ingestor/.env
+Environment=ADB_MDNS=0
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+ExecStart=/home/tyrion/agents/zixin/fanqie-ingestor/.venv/bin/fanqie-ingestor serve
+ExecStopPost=/home/tyrion/agents/zixin/fanqie-ingestor/scripts/avd-stop.sh
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=45
+
+[Install]
+WantedBy=default.target

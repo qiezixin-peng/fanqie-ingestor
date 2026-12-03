@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import threading
@@ -10,7 +11,7 @@ from typing import Any
 import httpx
 
 from .links import is_valid_id
-from .models import Candidate, IngestorError, VerifiedTrack
+from .models import Candidate, IngestorError, VerifiedTrack, VerifiedTrackEvidence
 
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -35,7 +36,7 @@ class PublicPageVerifier:
         max_retries: int = 2,
         retry_backoff_seconds: float = 1.5,
         page_cache_ttl_seconds: float = 60.0,
-        trust_env: bool = True,
+        trust_env: bool = False,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         on_tracks_discovered: Callable[[Sequence[Candidate]], object] | None = None,
@@ -65,13 +66,23 @@ class PublicPageVerifier:
             self._page_cache.clear()
 
     def fetch_track(self, book_id: str) -> VerifiedTrack:
+        return self.fetch_track_with_evidence(book_id).track
+
+    def fetch_track_with_evidence(
+        self, book_id: str, *, fresh: bool = False
+    ) -> VerifiedTrackEvidence:
         if not book_id.isdecimal():
             raise ValueError("book_id 必须是纯数字")
         url = self.base_url.format(book_id=book_id)
-        html = self._fetch(url)
+        html, from_cache = self._fetch_with_cache_flag(url, fresh=fresh)
         track = self.parse_track_html(html, expected_book_id=book_id)
         self._emit_discovered_tracks(html)
-        return track
+        digest = hashlib.sha256(html.encode("utf-8")).hexdigest()
+        return VerifiedTrackEvidence(
+            track=track,
+            response_sha256=digest,
+            from_cache=from_cache,
+        )
 
     def fetch_author_tracks(
         self, author_id: str
@@ -83,14 +94,19 @@ class PublicPageVerifier:
         return self.parse_author_html(html, expected_author_id=author_id)
 
     def _fetch(self, url: str) -> str:
+        html, _from_cache = self._fetch_with_cache_flag(url)
+        return html
+
+    def _fetch_with_cache_flag(self, url: str, *, fresh: bool = False) -> tuple[str, bool]:
         with self._lock:
-            cached = self._cached_html(url)
-            if cached is not None:
-                return cached
+            if not fresh:
+                cached = self._cached_html(url)
+                if cached is not None:
+                    return cached, True
             if self._fetch_override is not None:
                 html = self._fetch_override(url)
                 self._store_cached_html(url, html)
-                return html
+                return html, False
             for attempt in range(self.max_retries + 1):
                 self._wait_min_interval()
                 try:
@@ -109,7 +125,7 @@ class PublicPageVerifier:
                         raise wrapped from exc
                 else:
                     self._store_cached_html(url, html)
-                    return html
+                    return html, False
                 finally:
                     self._last_request_at = self._clock()
                 delay = self.retry_backoff_seconds * (2**attempt)

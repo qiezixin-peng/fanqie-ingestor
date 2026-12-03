@@ -5,6 +5,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .guard import parse_allow_sources
+
 _VALID_LOCATOR_MODES = frozenset({"local_android", "remote_http", "catalog_only"})
 _VALID_ANDROID_EXTRACT_MODES = frozenset({"frida", "share_link"})
 
@@ -103,7 +105,7 @@ class IngestorConfig:
     request_retry_backoff_seconds: float = 1.5
     page_cache_ttl_seconds: float = 60.0
     author_sync_ttl_seconds: float = 300.0
-    http_trust_env: bool = True
+    http_trust_env: bool = False
     locator_mode: str = "local_android"
     remote_url: str | None = None
     remote_token: str = ""
@@ -114,6 +116,11 @@ class IngestorConfig:
     stop_on_close: bool = False
     max_consecutive_errors: int = 3
     min_locate_interval_seconds: float = 0.0
+    align_lock_timeout_seconds: float = 5.0
+    circuit_cooldown_seconds: float = 0.0
+    miss_cache_ttl_seconds: float = 600.0
+    runtime_cmd_timeout_seconds: float = 180.0
+    allow_sources: tuple[str, ...] = ()
     android: AndroidConfig = field(default_factory=AndroidConfig)
 
     @classmethod
@@ -146,6 +153,9 @@ class IngestorConfig:
             or os.environ.get("FANQIE_RESOLVER_TOKEN")
             or ""
         ).strip()
+        raw_sources = os.environ.get("FANQIE_INGEST_ALLOW_SOURCES", "").strip()
+        parse_allow_sources(raw_sources)
+        allow_sources = tuple(part.strip() for part in raw_sources.split(",") if part.strip())
         return cls(
             db_path=Path(
                 os.environ.get("FANQIE_INGEST_DB_PATH", "./data/fanqie-ingestor.sqlite3")
@@ -172,7 +182,7 @@ class IngestorConfig:
             author_sync_ttl_seconds=_env_non_negative_float(
                 "FANQIE_INGEST_AUTHOR_SYNC_TTL_SECONDS", 300.0
             ),
-            http_trust_env=_env_bool("FANQIE_INGEST_HTTP_TRUST_ENV", True),
+            http_trust_env=_env_bool("FANQIE_INGEST_HTTP_TRUST_ENV", False),
             locator_mode=mode,
             remote_url=remote_url,
             remote_token=remote_token,
@@ -191,6 +201,19 @@ class IngestorConfig:
             min_locate_interval_seconds=_env_non_negative_float(
                 "FANQIE_INGEST_MIN_LOCATE_INTERVAL_SECONDS", 0.0
             ),
+            align_lock_timeout_seconds=_env_non_negative_float(
+                "FANQIE_INGEST_LOCK_TIMEOUT_SECONDS", 5.0
+            ),
+            circuit_cooldown_seconds=_env_non_negative_float(
+                "FANQIE_INGEST_CIRCUIT_COOLDOWN_SECONDS", 0.0
+            ),
+            miss_cache_ttl_seconds=_env_non_negative_float(
+                "FANQIE_INGEST_MISS_CACHE_TTL_SECONDS", 600.0
+            ),
+            runtime_cmd_timeout_seconds=_env_positive_float(
+                "FANQIE_INGEST_RUNTIME_CMD_TIMEOUT_SECONDS", 180.0
+            ),
+            allow_sources=allow_sources,
             android=AndroidConfig.from_env(),
         )
 

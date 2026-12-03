@@ -10,6 +10,7 @@ from .models import (
     Candidate,
     EvaluatedCandidate,
     IngestorError,
+    MatchAssessment,
     SongQuery,
     VerifiedTrack,
 )
@@ -27,6 +28,7 @@ def evaluate_candidates(
     default_source: str,
     min_confidence: float = MIN_CANDIDATE_CONFIDENCE,
     max_items: int = 5,
+    assessments_out: list[MatchAssessment] | None = None,
 ) -> tuple[tuple[EvaluatedCandidate, ...], IngestorError | None]:
     evaluated: list[EvaluatedCandidate] = []
     seen: set[str] = set()
@@ -78,6 +80,8 @@ def evaluate_candidates(
                 author_id=cand.author_id,
             )
         assessment = assess_candidate(query, track)
+        if assessments_out is not None:
+            assessments_out.append(assessment)
         if min_confidence > 0 and assessment.confidence < min_confidence:
             continue
         evaluated.append(
@@ -131,8 +135,46 @@ def build_aligned_result(
     )
 
 
+def classify_miss_reason(
+    assessments: Sequence[MatchAssessment],
+    kept: Sequence[EvaluatedCandidate] = (),
+) -> str:
+    """Summarize why search/catalog candidates did not auto-confirm into a canonical enum."""
+    unique_kept_ids = {item.book_id for item in kept}
+    if len(unique_kept_ids) >= 2 and kept[0].auto_confirmable:
+        return "ambiguous_candidates"
+    if any(item.version_conflict for item in assessments) or any(
+        "版本词存在冲突" in cand.reasons for cand in kept
+    ):
+        return "version_mismatch"
+    if kept:
+        top = kept[0]
+        if top.title_score >= 0.98 and top.artist_score < 0.95:
+            return "title_ok_singer_mismatch"
+        if top.artist_score >= 0.95 and top.title_score < 0.98:
+            return "singer_ok_title_mismatch"
+        if top.title_score >= 0.85 and top.artist_score < 0.80:
+            return "title_ok_singer_mismatch"
+        if top.artist_score >= 0.80 and top.title_score < 0.85:
+            return "singer_ok_title_mismatch"
+        if len(unique_kept_ids) >= 2:
+            return "ambiguous_candidates"
+        return "no_title_no_singer_match"
+    if not assessments:
+        return "empty_search"
+    if any(item.title_score >= 0.85 and item.artist_score < 0.80 for item in assessments):
+        return "title_ok_singer_mismatch"
+    if any(item.artist_score >= 0.80 and item.title_score < 0.85 for item in assessments):
+        return "singer_ok_title_mismatch"
+    return "no_title_no_singer_match"
+
+
 def needs_review_result(
-    query: SongQuery, candidates: tuple[EvaluatedCandidate, ...], reason: str
+    query: SongQuery,
+    candidates: tuple[EvaluatedCandidate, ...],
+    reason: str,
+    *,
+    miss_reason: str | None = None,
 ) -> AlignResult:
     top = candidates[0]
     return AlignResult(
@@ -153,6 +195,7 @@ def needs_review_result(
         match_source=top.source,
         reason=reason,
         reasons=top.reasons,
+        miss_reason=miss_reason,
         candidates=candidates,
     )
 
@@ -164,6 +207,7 @@ def error_result(query: SongQuery, exc: IngestorError) -> AlignResult:
         query_artist=query.artist,
         status=AlignStatus.ERROR,
         error_code=exc.error_code,
+        retryable=exc.retryable,
         reason=str(exc),
     )
 
