@@ -6,8 +6,11 @@ import shlex
 import subprocess
 import threading
 from collections.abc import Callable
+from typing import Literal
 
 from .models import IngestorError
+
+RuntimeState = Literal["stopped", "starting", "running", "stopping"]
 
 
 def _default_run(argv: list[str], timeout_seconds: float) -> None:
@@ -48,8 +51,9 @@ class OnDemandRuntimeManager:
         self._android_lock = android_lock
         self._on_before_stop = on_before_stop
         self._runner = runner or _default_run
-        self._lock = threading.RLock()
-        self._active = False
+        self._op_lock = threading.RLock()
+        self._state_lock = threading.Lock()
+        self._state: RuntimeState = "stopped"
         self._timer: threading.Timer | None = None
 
     @property
@@ -57,30 +61,40 @@ class OnDemandRuntimeManager:
         return bool(self.start_cmd)
 
     @property
+    def state(self) -> RuntimeState:
+        with self._state_lock:
+            return self._state
+
+    @property
     def is_active(self) -> bool:
-        with self._lock:
-            return self._active
+        return self.state == "running"
 
     def ensure_started(self) -> None:
-        with self._lock:
-            self._cancel_timer_locked()
-            if not self.start_cmd or self._active:
-                return
-            argv = shlex.split(self.start_cmd, posix=(os.name != "nt"))
+        with self._op_lock:
+            with self._state_lock:
+                self._cancel_timer_locked()
+                if not self.start_cmd or self._state == "running":
+                    return
+                self._state = "starting"
+            started = False
             try:
+                argv = shlex.split(self.start_cmd, posix=(os.name != "nt"))
                 self._runner(argv, self.command_timeout_seconds)
+                started = True
             except Exception as exc:
                 raise IngestorError(
                     f"按需启动运行时失败: {exc}",
                     error_code="runtime_start_failed",
                     retryable=True,
                 ) from exc
-            self._active = True
+            finally:
+                with self._state_lock:
+                    self._state = "running" if started else "stopped"
 
     def mark_activity(self) -> None:
-        with self._lock:
+        with self._state_lock:
             self._cancel_timer_locked()
-            if not (self._active and self.stop_cmd and self.idle_stop_seconds > 0):
+            if not (self._state == "running" and self.stop_cmd and self.idle_stop_seconds > 0):
                 return
             timer = threading.Timer(self.idle_stop_seconds, self._on_idle_timeout)
             timer.daemon = True
@@ -88,31 +102,39 @@ class OnDemandRuntimeManager:
             self._timer = timer
 
     def stop_now(self, *, raise_on_error: bool = True) -> None:
-        with self._lock:
-            self._cancel_timer_locked()
-            if not self._active or not self.stop_cmd:
-                self._active = False
-                return
-            if self._on_before_stop is not None:
-                with contextlib.suppress(Exception):
-                    self._on_before_stop()
-            argv = shlex.split(self.stop_cmd, posix=(os.name != "nt"))
+        with self._op_lock:
+            with self._state_lock:
+                self._cancel_timer_locked()
+                if self._state == "stopped" or not self.stop_cmd:
+                    self._state = "stopped"
+                    return
+                self._state = "stopping"
             try:
-                self._runner(argv, self.command_timeout_seconds)
-            except Exception as exc:
-                if raise_on_error:
-                    raise IngestorError(
-                        f"按需停止运行时失败: {exc}",
-                        error_code="runtime_stop_failed",
-                        retryable=True,
-                    ) from exc
+                if self._on_before_stop is not None:
+                    with contextlib.suppress(Exception):
+                        self._on_before_stop()
+                try:
+                    argv = shlex.split(self.stop_cmd, posix=(os.name != "nt"))
+                    self._runner(argv, self.command_timeout_seconds)
+                except Exception as exc:
+                    if raise_on_error:
+                        raise IngestorError(
+                            f"按需停止运行时失败: {exc}",
+                            error_code="runtime_stop_failed",
+                            retryable=True,
+                        ) from exc
             finally:
-                self._active = False
+                with self._state_lock:
+                    self._state = "stopped"
 
     def close(self) -> None:
-        with self._lock:
-            self._cancel_timer_locked()
-            if self.stop_on_close and self._active and self.stop_cmd:
+        with self._op_lock:
+            with self._state_lock:
+                self._cancel_timer_locked()
+                should_stop = (
+                    self.stop_on_close and self._state != "stopped" and bool(self.stop_cmd)
+                )
+            if should_stop:
                 self.stop_now(raise_on_error=False)
 
     def _on_idle_timeout(self) -> None:

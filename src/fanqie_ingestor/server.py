@@ -5,14 +5,15 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from . import __version__
 from .config import IngestorConfig
 from .engine import FanqieIngestor
-from .guard import is_source_allowed, parse_allow_sources
+from .guard import parse_allow_sources
+from .http_security import install_security_and_error_handlers
 from .links import is_valid_id, normalize_track_url
 from .models import AlignResult, AlignStatus, IngestorError, SongQuery
 
@@ -98,17 +99,17 @@ def create_app(
     app = FastAPI(
         title="番茄音乐独立入库组件",
         version=__version__,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
         lifespan=lifespan,
     )
+    install_security_and_error_handlers(app, allow_networks=allow_networks)
 
     def require_token(
-        request: Request,
         x_ingestor_token: Annotated[str | None, Header()] = None,
         x_resolver_token: Annotated[str | None, Header()] = None,
     ) -> None:
-        client_host = request.client.host if request.client is not None else None
-        if not is_source_allowed(client_host, allow_networks):
-            raise HTTPException(status_code=403, detail="来源 IP 不在允许列表")
         supplied = (x_ingestor_token or x_resolver_token or "").strip()
         if not supplied or not secrets.compare_digest(supplied, token):
             raise HTTPException(status_code=403, detail="入库服务令牌无效")
@@ -123,6 +124,7 @@ def create_app(
             "verify_public_page": active_config.verify_public_page,
             "on_demand_configured": active_ingestor.runtime.configured,
             "runtime_active": active_ingestor.runtime.is_active,
+            "runtime_state": active_ingestor.runtime.state,
             "idle_stop_seconds": active_config.idle_stop_seconds,
             "stop_on_close": active_config.stop_on_close,
             **active_ingestor.health_diagnostics(),

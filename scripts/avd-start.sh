@@ -10,6 +10,48 @@ export ADB_MDNS=0
 ADB="$ANDROID_SDK_ROOT/platform-tools/adb"
 EMULATOR="$ANDROID_SDK_ROOT/emulator/emulator"
 SERIAL="emulator-5554"
+AVD_NAME="fanqie_api34"
+
+find_avd_pids() {
+  local proc_dir pid arg prev exe matched
+  local -a args
+  for proc_dir in /proc/[0-9]*; do
+    [ -r "$proc_dir/cmdline" ] || continue
+    args=()
+    if ! {
+      while IFS= read -r -d '' arg || [ -n "$arg" ]; do
+        args+=("$arg")
+      done < "$proc_dir/cmdline"
+    } 2>/dev/null; then
+      continue
+    fi
+    [ "${#args[@]}" -gt 0 ] || continue
+    exe="${args[0]##*/}"
+    case "$exe" in
+      qemu-system-x86_64|qemu-system-x86_64-*) ;;
+      *) continue ;;
+    esac
+    prev=""
+    matched=0
+    for arg in "${args[@]:1}"; do
+      if [ "$prev" = "-avd" ] && [ "$arg" = "$AVD_NAME" ]; then
+        matched=1
+        break
+      fi
+      case "$arg" in
+        "-avd=$AVD_NAME"|"@$AVD_NAME"|*"/${AVD_NAME}.avd/"*)
+          matched=1
+          break
+          ;;
+      esac
+      prev="$arg"
+    done
+    if [ "$matched" -eq 1 ]; then
+      pid="${proc_dir##*/}"
+      printf '%s\n' "$pid"
+    fi
+  done
+}
 
 disable_animations() {
   "$ADB" -s "$SERIAL" shell settings put global window_animation_scale 0
@@ -36,8 +78,8 @@ if is_ready; then
 fi
 
 mkdir -p "$ANDROID_AVD_HOME"
-if ! pgrep -f '[q]emu-system-x86_64.*fanqie_api34' >/dev/null 2>&1; then
-  setsid -f "$EMULATOR" -avd fanqie_api34 -no-window -no-audio -no-boot-anim \
+if [ -z "$(find_avd_pids)" ]; then
+  setsid -f "$EMULATOR" -avd "$AVD_NAME" -no-window -no-audio -no-boot-anim \
     -no-snapshot -gpu swiftshader_indirect -memory 3072 -cores 4 \
     -dns-server 223.5.5.5,119.29.29.29 -no-metrics \
     > "$BASE_DIR/runtime/avd/emulator.log" 2>&1 < /dev/null
@@ -53,7 +95,7 @@ for _ in $(seq 1 90); do
   sleep 2
 done
 
-echo "Timed out waiting for 'fanqie_api34' ($SERIAL) to boot." >&2
+echo "Timed out waiting for '$AVD_NAME' ($SERIAL) to boot." >&2
 if [ -f "$BASE_DIR/runtime/avd/emulator.log" ]; then
   tail -n 40 "$BASE_DIR/runtime/avd/emulator.log" >&2 || true
 fi

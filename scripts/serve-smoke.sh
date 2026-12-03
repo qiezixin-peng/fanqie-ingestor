@@ -74,10 +74,12 @@ with httpx.Client(base_url=base_url, timeout=180.0, trust_env=False) as client:
 
     health = client.get("/v1/health", headers=headers)
     assert health.status_code == 200, f"expected 200 health, got {health.status_code}: {health.text}"
+    assert health.headers.get("cache-control") == "no-store", health.headers
     h_json = health.json()
     assert h_json["extract_mode"] == "share_link", h_json
     assert h_json["on_demand_configured"] is True, h_json
-    print(f"OK unauth=403, health=200 extract_mode={h_json['extract_mode']} runtime_active={h_json['runtime_active']}")
+    assert h_json["runtime_state"] == "stopped", h_json
+    print(f"OK unauth=403, health=200 extract_mode={h_json['extract_mode']} runtime_active={h_json['runtime_active']} runtime_state={h_json['runtime_state']}")
 
     cached = client.post(
         "/v1/align",
@@ -94,6 +96,12 @@ with httpx.Client(base_url=base_url, timeout=180.0, trust_env=False) as client:
     if full_mode == "1":
         bad_auth = client.get("/v1/health", headers={"X-Ingestor-Token": "invalid-smoke-token"})
         assert bad_auth.status_code == 403, f"expected 403 on bad token, got {bad_auth.status_code}"
+        assert bad_auth.headers.get("cache-control") == "no-store", bad_auth.headers
+
+        for disabled_doc_path in ("/docs", "/redoc", "/openapi.json"):
+            doc_res = client.get(disabled_doc_path)
+            assert doc_res.status_code == 404, f"expected 404 on {disabled_doc_path}, got {doc_res.status_code}"
+            assert doc_res.headers.get("cache-control") == "no-store", doc_res.headers
 
         for diag_key in (
             "busy",
@@ -169,7 +177,8 @@ with httpx.Client(base_url=base_url, timeout=180.0, trust_env=False) as client:
         assert l_json["status"] == "aligned", l_json
         after_live = client.get("/v1/health", headers=headers).json()
         assert after_live["runtime_active"] is True, f"expected runtime_active=True after live locate: {after_live}"
-        print(f"OK live_miss status={l_json['status']} book_id={l_json['book_id']} runtime_active={after_live['runtime_active']}")
+        assert after_live["runtime_state"] == "running", after_live
+        print(f"OK live_miss status={l_json['status']} book_id={l_json['book_id']} runtime_active={after_live['runtime_active']} runtime_state={after_live['runtime_state']}")
 
         if full_mode == "1":
             batch = client.post(
@@ -199,7 +208,9 @@ with httpx.Client(base_url=base_url, timeout=180.0, trust_env=False) as client:
         assert stopped.status_code == 200, f"runtime stop failed: {stopped.status_code} {stopped.text}"
         s_json = stopped.json()
         assert s_json["runtime_active"] is False, s_json
-        print(f"OK runtime_stop runtime_active={s_json['runtime_active']}")
+        after_stop = client.get("/v1/health", headers=headers).json()
+        assert after_stop["runtime_state"] == "stopped", after_stop
+        print(f"OK runtime_stop runtime_active={s_json['runtime_active']} runtime_state={after_stop['runtime_state']}")
     elif full_mode == "1":
         batch = client.post(
             "/v1/align/batch",

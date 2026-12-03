@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import threading
+import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -581,3 +583,175 @@ def test_catalog_coordinator_author_sync_thread_safe(tmp_path: Path) -> None:
             list(pool.map(_worker, range(8)))
         assert errors == []
         assert len(ing._catalog._author_synced_at) <= 1001
+
+
+def test_health_nonblocking_during_slow_runtime_start_and_stop(tmp_path: Path) -> None:
+    start_entered = threading.Event()
+    start_release = threading.Event()
+    stop_entered = threading.Event()
+    stop_release = threading.Event()
+
+    def _runner(argv: list[str], _timeout: float) -> None:
+        if argv == ["start-avd"]:
+            start_entered.set()
+            assert start_release.wait(timeout=5.0)
+        elif argv == ["stop-avd"]:
+            stop_entered.set()
+            assert stop_release.wait(timeout=5.0)
+
+    cfg = IngestorConfig(
+        db_path=tmp_path / "rt-nonblock.sqlite3",
+        server_token="tok",
+        verify_public_page=False,
+        start_cmd="start-avd",
+        stop_cmd="stop-avd",
+    )
+    runtime = OnDemandRuntimeManager(
+        start_cmd=cfg.start_cmd,
+        stop_cmd=cfg.stop_cmd,
+        runner=_runner,
+    )
+    ingestor = FanqieIngestor(cfg, runtime=runtime)
+    headers = {"X-Ingestor-Token": "tok"}
+    try:
+        with (
+            TestClient(create_app_with(cfg, ingestor)) as client,
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            init_h = client.get("/v1/health", headers=headers)
+            assert init_h.status_code == 200
+            assert init_h.json()["runtime_state"] == "stopped"
+            assert init_h.json()["runtime_active"] is False
+
+            start_future = pool.submit(client.post, "/v1/runtime/start", headers=headers)
+            assert start_entered.wait(timeout=3.0)
+            t0 = time.monotonic()
+            h_starting = client.get("/v1/health", headers=headers)
+            assert (time.monotonic() - t0) < 0.5
+            assert h_starting.status_code == 200
+            assert h_starting.headers.get("cache-control") == "no-store"
+            assert h_starting.json()["runtime_state"] == "starting"
+            assert h_starting.json()["runtime_active"] is False
+
+            start_release.set()
+            start_res = start_future.result(timeout=5.0)
+            assert start_res.status_code == 200
+            assert start_res.json() == {
+                "status": "ok",
+                "on_demand_configured": True,
+                "runtime_active": True,
+            }
+            assert client.get("/v1/health", headers=headers).json()["runtime_state"] == "running"
+
+            stop_future = pool.submit(client.post, "/v1/runtime/stop", headers=headers)
+            assert stop_entered.wait(timeout=3.0)
+            t1 = time.monotonic()
+            h_stopping = client.get("/v1/health", headers=headers)
+            assert (time.monotonic() - t1) < 0.5
+            assert h_stopping.status_code == 200
+            assert h_stopping.json()["runtime_state"] == "stopping"
+            assert h_stopping.json()["runtime_active"] is False
+
+            stop_release.set()
+            stop_res = stop_future.result(timeout=5.0)
+            assert stop_res.status_code == 200
+            assert stop_res.json() == {
+                "status": "ok",
+                "on_demand_configured": True,
+                "runtime_active": False,
+            }
+            assert client.get("/v1/health", headers=headers).json()["runtime_state"] == "stopped"
+    finally:
+        start_release.set()
+        stop_release.set()
+        ingestor.close()
+
+
+def test_http_security_hardening_docs_headers_body_limit_and_global_allowlist(
+    tmp_path: Path,
+) -> None:
+    cfg = IngestorConfig(
+        db_path=tmp_path / "sec.sqlite3",
+        server_token="tok",
+        verify_public_page=False,
+    )
+    ingestor = FanqieIngestor(cfg)
+    app = create_app_with(cfg, ingestor)
+
+    @app.get("/_test_boom")
+    def _boom() -> dict[str, Any]:
+        raise RuntimeError("boom")
+
+    headers = {"X-Ingestor-Token": "tok"}
+    try:
+        with TestClient(app, raise_server_exceptions=False) as client:
+            for doc_path in ("/docs", "/redoc", "/openapi.json"):
+                res = client.get(doc_path)
+                assert res.status_code == 404
+                assert res.headers.get("cache-control") == "no-store"
+
+            h = client.get("/v1/health", headers=headers)
+            assert h.status_code == 200
+            assert h.headers.get("cache-control") == "no-store"
+            assert h.json()["runtime_state"] == "stopped"
+
+            unauth = client.get("/v1/health")
+            assert unauth.status_code == 403
+            assert unauth.headers.get("cache-control") == "no-store"
+
+            invalid = client.post(
+                "/v1/align",
+                headers={**headers, "Content-Type": "application/json"},
+                json={"use_cache": {"invalid": True}},
+            )
+            assert invalid.status_code == 422
+            assert invalid.headers.get("cache-control") == "no-store"
+            assert invalid.json()["error_code"] == "validation_error"
+
+            oversized = client.post(
+                "/v1/align",
+                headers={**headers, "Content-Type": "application/json"},
+                content=b"{" + (b" " * 1_048_576),
+            )
+            assert oversized.status_code == 413
+            assert oversized.headers.get("cache-control") == "no-store"
+            assert oversized.json()["error_code"] == "payload_too_large"
+
+            def _chunks() -> Iterator[bytes]:
+                for _ in range(17):
+                    yield b"x" * 65536
+
+            streamed = client.post(
+                "/v1/align",
+                headers={**headers, "Content-Type": "application/json"},
+                content=_chunks(),
+            )
+            assert streamed.status_code == 413
+            assert streamed.headers.get("cache-control") == "no-store"
+            assert streamed.json()["error_code"] == "payload_too_large"
+
+            boom_res = client.get("/_test_boom", headers=headers)
+            assert boom_res.status_code == 500
+            assert boom_res.headers.get("cache-control") == "no-store"
+            assert boom_res.json()["error_code"] == "internal_error"
+    finally:
+        ingestor.close()
+
+    ip_cfg = IngestorConfig(
+        db_path=tmp_path / "sec-ip.sqlite3",
+        server_token="tok",
+        allow_sources=("127.0.0.1/32",),
+        verify_public_page=False,
+    )
+    ip_ingestor = FanqieIngestor(ip_cfg)
+    try:
+        with TestClient(create_app_with(ip_cfg, ip_ingestor)) as ip_client:
+            for path in ("/docs", "/v1/health"):
+                blocked = ip_client.get(path, headers=headers)
+                assert blocked.status_code == 403
+                assert blocked.headers.get("cache-control") == "no-store"
+                body = blocked.json()
+                assert body["error_code"] == "forbidden_source"
+                assert body["detail"] == "来源 IP 不在允许列表"
+    finally:
+        ip_ingestor.close()

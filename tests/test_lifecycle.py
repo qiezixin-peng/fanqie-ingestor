@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
+
+import pytest
 
 from fanqie_ingestor.config import IngestorConfig
 from fanqie_ingestor.engine import FanqieIngestor
 from fanqie_ingestor.lifecycle import OnDemandRuntimeManager
-from fanqie_ingestor.models import AlignStatus, Candidate, SongQuery
+from fanqie_ingestor.models import AlignStatus, Candidate, IngestorError, SongQuery
 from fanqie_ingestor.verifier import PublicPageVerifier
 
 
@@ -142,3 +145,57 @@ def test_stop_on_close_stops_active_runtime(tmp_path: Path) -> None:
         assert runtime.is_active is True
     assert runtime.is_active is False
     assert events == [["start-redroid"], ["stop-redroid"]]
+
+
+def test_runtime_state_nonblocking_during_slow_start_and_stop() -> None:
+    start_entered = threading.Event()
+    start_release = threading.Event()
+    stop_entered = threading.Event()
+    stop_release = threading.Event()
+    should_fail = False
+
+    def _runner(argv: list[str], _timeout: float) -> None:
+        if argv == ["start-avd"]:
+            start_entered.set()
+            assert start_release.wait(timeout=5.0)
+            if should_fail:
+                raise RuntimeError("boot fail")
+        elif argv == ["stop-avd"]:
+            stop_entered.set()
+            assert stop_release.wait(timeout=5.0)
+
+    runtime = OnDemandRuntimeManager(
+        start_cmd="start-avd",
+        stop_cmd="stop-avd",
+        runner=_runner,
+    )
+    assert runtime.state == "stopped" and runtime.is_active is False
+
+    start_thread = threading.Thread(target=runtime.ensure_started)
+    start_thread.start()
+    assert start_entered.wait(timeout=3.0)
+    t0 = time.monotonic()
+    assert runtime.state == "starting"
+    assert runtime.is_active is False
+    assert (time.monotonic() - t0) < 0.5
+    start_release.set()
+    start_thread.join(timeout=3.0)
+    assert runtime.state == "running" and runtime.is_active is True
+
+    stop_thread = threading.Thread(target=runtime.stop_now)
+    stop_thread.start()
+    assert stop_entered.wait(timeout=3.0)
+    t1 = time.monotonic()
+    assert runtime.state == "stopping"
+    assert runtime.is_active is False
+    assert (time.monotonic() - t1) < 0.5
+    stop_release.set()
+    stop_thread.join(timeout=3.0)
+    assert runtime.state == "stopped" and runtime.is_active is False
+
+    should_fail = True
+    start_entered.clear()
+    start_release.set()
+    with pytest.raises(IngestorError, match="按需启动运行时失败"):
+        runtime.ensure_started()
+    assert runtime.state == "stopped" and runtime.is_active is False

@@ -8,7 +8,11 @@ Type=simple
 WorkingDirectory=/home/tyrion/agents/zixin/fanqie-ingestor
 EnvironmentFile=/home/tyrion/agents/zixin/fanqie-ingestor/.env
 Environment=ADB_MDNS=0
-UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+NoNewPrivileges=true
+UMask=0077
+MemoryHigh=5G
+MemoryMax=6G
 ExecStart=/home/tyrion/agents/zixin/fanqie-ingestor/.venv/bin/fanqie-ingestor serve
 ExecStopPost=/home/tyrion/agents/zixin/fanqie-ingestor/scripts/avd-stop.sh
 Restart=on-failure

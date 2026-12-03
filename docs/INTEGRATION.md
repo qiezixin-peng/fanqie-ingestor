@@ -7,7 +7,7 @@
 ## 1. 服务启停、systemd 与自检（Linux KVM + Google AVD）
 
 ### 方式 A：`systemd --user`（推荐生产常驻）
-模板位于 [`deploy/fanqie-ingestor.service`](file:///home/tyrion/agents/zixin/fanqie-ingestor/deploy/fanqie-ingestor.service)（内置 `ADB_MDNS=0`、清空代理环境变量、`Restart=on-failure` 与 `ExecStopPost=avd-stop.sh`）：
+模板位于 [`deploy/fanqie-ingestor.service`](file:///home/tyrion/agents/zixin/fanqie-ingestor/deploy/fanqie-ingestor.service)（内置 `ADB_MDNS=0`、清空包含 `NO_PROXY`/`no_proxy` 在内的代理环境变量、`NoNewPrivileges=true`、`UMask=0077`、`MemoryHigh=5G`、`MemoryMax=6G`、`Restart=on-failure` 与 `ExecStopPost=avd-stop.sh`）：
 
 ```bash
 mkdir -p ~/.config/systemd/user
@@ -36,11 +36,11 @@ systemctl --user status fanqie-ingestor.service
 
 ---
 
-## 2. 鉴权与来源 IP 边界
+## 2. 鉴权、来源 IP 边界与 HTTP 安全加固
 
-除 OpenAPI 文档外，所有 `/v1/*` 接口必须通过以下两重校验（否则返回 HTTP `403`）：
-1. **访问令牌**：主请求头 `X-Ingestor-Token: <FANQIE_INGEST_TOKEN>`（兼容 `X-Resolver-Token`）；
-2. **来源 IP 白名单**（可选）：`FANQIE_INGEST_ALLOW_SOURCES`（逗号分隔 IP/CIDR，如 `127.0.0.1,::1`；留空时由 `127.0.0.1` 绑定监听隔离）；
+默认关闭 OpenAPI 文档端点（`/docs`、`/redoc`、`/openapi.json` 均返回 HTTP `404`）。全站所有 HTTP 响应固定附带 `Cache-Control: no-store`，请求体上限固定为 **1 MiB（`1,048,576` 字节，超限返回 HTTP `413` + `error_code="payload_too_large"`，同时覆盖 `Content-Length` 预检与流式/分块传输）**。所有 `/v1/*` 接口必须通过以下校验（否则返回 HTTP `403`）：
+1. **全局来源 IP 白名单**（可选）：`FANQIE_INGEST_ALLOW_SOURCES`（逗号分隔 IP/CIDR，如 `127.0.0.1,::1`；在 ASGI 中间件对全站所有路径生效，留空时由 `127.0.0.1` 绑定监听隔离）；
+2. **访问令牌**：主请求头 `X-Ingestor-Token: <FANQIE_INGEST_TOKEN>`（兼容 `X-Resolver-Token`）；
 3. **代理隔离**：`FANQIE_INGEST_HTTP_TRUST_ENV` 默认 `false`，避免主机环境变量中的 `HTTP_PROXY`/`HTTPS_PROXY` 劫持 `novelfm.com` 公开页核验请求。
 
 ---
@@ -67,17 +67,18 @@ systemctl --user status fanqie-ingestor.service
 ## 4. HTTP 接口规范
 
 ### `GET /v1/health`
-返回服务配置、按需生命周期开关、锁占用、进程级熔断快照、未命中缓存条目数及 SQLite 统计：
+返回服务配置、按需生命周期开关与非阻塞瞬时状态（`runtime_state`: `"stopped" | "starting" | "running" | "stopping"`，AVD 冷启/停机期间毫秒级响应不阻塞）、锁占用、进程级熔断快照、未命中缓存条目数及 SQLite 统计：
 
 ```json
 {
   "status": "ok",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "locator_mode": "local_android",
   "extract_mode": "share_link",
   "verify_public_page": true,
   "on_demand_configured": true,
   "runtime_active": false,
+  "runtime_state": "stopped",
   "idle_stop_seconds": 300.0,
   "stop_on_close": true,
   "busy": false,
